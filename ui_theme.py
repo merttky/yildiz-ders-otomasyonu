@@ -151,10 +151,14 @@ def dialog(parent, title: str, *, width: int = 0, height: int = 0) -> ctk.CTkTop
         if not window.winfo_exists():
             return
         window.update_idletasks()
-        x = parent.winfo_rootx() + (parent.winfo_width() - window.winfo_width()) // 2
-        y = parent.winfo_rooty() + max(0, (parent.winfo_height() - window.winfo_height()) // 3)
-        x = keep_inside(x, window.winfo_width(), window.winfo_screenwidth(), 10)
-        y = keep_inside(y, window.winfo_height(), window.winfo_screenheight(), SCREEN_MARGIN)
+        # Windows still reports a placeholder size here, so use the size that was asked for.
+        scale = window._get_window_scaling()
+        w = int(width * scale) or window.winfo_reqwidth()
+        h = int(height * scale) or window.winfo_reqheight()
+        x = parent.winfo_rootx() + (parent.winfo_width() - w) // 2
+        y = parent.winfo_rooty() + max(0, (parent.winfo_height() - h) // 3)
+        x = keep_inside(x, w, window.winfo_screenwidth(), 10)
+        y = keep_inside(y, h, window.winfo_screenheight(), SCREEN_MARGIN)
         tk.Toplevel.geometry(window, f"+{x}+{y}")
         window.lift()
 
