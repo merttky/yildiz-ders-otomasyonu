@@ -3,6 +3,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import main
+import ui_theme
 
 
 class AppTests(unittest.TestCase):
@@ -55,6 +56,51 @@ class AppTests(unittest.TestCase):
         self.assertIn("Öncelikli", str(notify.call_args))
         self.assertIn("Demo", str(notify.call_args))
         self.app.ui_call.assert_called_once()
+
+    def test_hero_leads_to_the_next_useful_action(self):
+        app = self.app
+        app._saving = False
+        app.scheduler = Mock(is_running=True)
+        app.scheduler.get_next_lesson.return_value = dict(
+            self.lesson, day_label="yarın", delta_seconds=90000, is_now=False)
+        app.session_manager = None
+        self.assertEqual(app._hero()[-1], app.open_account_window)
+        app.session_manager = Mock(auth_failed=False, last_error="")
+        eyebrow, title, detail, _, command = app._hero()
+        self.assertEqual((title, detail, command), ("Demo", "Yarın 09:00–10:30", app.handle_manual_join))
+        self.assertEqual(eyebrow, "1 gün 1 sa sonra derse otomatik girilecek")
+        upcoming = app.scheduler.get_next_lesson.return_value
+        for changes in (dict(launch="requested"), dict(launch="uncertain"), dict(launch="failed")):
+            app.scheduler.get_next_lesson.return_value = dict(upcoming, is_now=True, **changes)
+            self.assertNotIn("otomatik", app._hero()[0])
+        app.scheduler.get_next_lesson.return_value = dict(upcoming, is_now=True)
+        self.assertIn("otomatik girilecek", app._hero()[0])
+        app.scheduler.is_running = False
+        self.assertNotIn("girilecek", app._hero()[0])
+        app.scheduler.get_next_lesson.return_value = None
+        self.assertEqual(app._hero()[-1], app.open_course_selector)
+        app.session_manager.auth_failed = True
+        self.assertEqual(app._hero()[-1], app.open_account_window)
+        self.assertEqual(app._automation_state()[0], "Otomasyon duraklatıldı")
+
+    @patch("main.load_schedule", return_value={})
+    @patch("main.manual_candidates")
+    def test_overlapping_lessons_ask_which_one(self, candidates, load):
+        self.app._saving = False
+        self.app._choose_lesson = Mock()
+        self.app._open_lesson = Mock()
+        pairs = [(self.now, self.lesson), (self.now, dict(self.lesson, desc="B"))]
+        candidates.return_value = pairs
+        self.app.handle_manual_join()
+        self.app._choose_lesson.assert_called_once_with(pairs)
+        self.app._open_lesson.assert_not_called()
+        candidates.return_value = pairs[:1]
+        self.app.handle_manual_join()
+        self.app._open_lesson.assert_called_once_with(*pairs[0])
+
+    def test_touchpad_distance_keeps_its_sign(self):
+        for x, y in ((0, 5), (3, -7), (-2, 12), (-1, -1)):
+            self.assertEqual(ui_theme.touchpad_dy(((x & 0xFFFF) << 16) | (y & 0xFFFF)), y)
 
     @patch("main.apply_schedule_preview")
     def test_stale_preview_never_reports_success(self, apply):

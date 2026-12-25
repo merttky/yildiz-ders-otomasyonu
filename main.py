@@ -1,6 +1,6 @@
 """
 YILDIZ Ders Otomasyonu - Main GUI & Application
-v2.3 - Selenium-free, Lightweight & Thread-Safe
+v2.4 - Selenium-free, Lightweight & Thread-Safe
 """
 from __future__ import annotations
 
@@ -11,9 +11,11 @@ import threading
 from typing import Dict, List, Optional, Tuple
 
 import tkinter as tk
-from tkinter import messagebox, ttk
-from tkinter.scrolledtext import ScrolledText
+from tkinter import messagebox
 
+import customtkinter as ctk
+
+import ui_theme as ui
 from automation_service import (
     ERROR_MESSAGES, apply_schedule_preview, launch_lesson, preview_schedules,
 )
@@ -66,6 +68,8 @@ def format_delta_time(delta_sec: int) -> str:
     if total_minutes < 60:
         return f"{total_minutes} dk"
     hours = total_minutes // 60
+    if hours >= 24:
+        return f"{hours // 24} gün" + (f" {hours % 24} sa" if hours % 24 else "")
     mins = total_minutes % 60
     return f"{hours} sa {mins:02d} dk"
 
@@ -94,12 +98,16 @@ class AutomationApp:
     """
 
     webhook_url = ""
+    _username = ""
+    _password = ""
+    _account_window = None
     telegram: Tuple[str, str] = ("", "")
 
-    def __init__(self, root: tk.Tk):
+    def __init__(self, root: ctk.CTk):
         self.root = root
         self.root.title(f"{APP_NAME} {APP_VERSION}")
-        self.root.minsize(680, 460)
+        self.root.geometry("760x640")
+        self.root.minsize(620, 500)
 
         # Thread-safe session manager
         self.session_manager: Optional[YTUSessionManager] = None
@@ -110,6 +118,7 @@ class AutomationApp:
         self._status_after_id: Optional[str] = None
 
         # Build UI layout
+        ui.setup(root)
         self._build_ui()
 
         # Initialize credentials and data
@@ -165,70 +174,69 @@ class AutomationApp:
     # ── UI Construction ──────────────────────────────────────────────────────
 
     def _build_ui(self) -> None:
-        body = ttk.Frame(self.root, padding=(18, 14))
-        body.pack(fill="both", expand=True)
+        self.root.configure(fg_color=ui.BACKGROUND)
+        body = ctk.CTkFrame(self.root, fg_color="transparent")
+        body.pack(fill="both", expand=True, padx=20, pady=16)
+        body.grid_columnconfigure(0, weight=1)
+        body.grid_rowconfigure(4, weight=1)
 
-        login = ttk.Frame(body)
-        login.pack(fill="x")
-        login.columnconfigure(1, weight=2)
-        login.columnconfigure(3, weight=1)
-        ttk.Label(login, text="Okul e-postası").grid(row=0, column=0)
-        self.username_entry = ttk.Entry(login, width=24)
-        self.username_entry.grid(row=0, column=1, padx=(8, 14), sticky="ew")
-        ttk.Label(login, text="Şifre").grid(row=0, column=2)
-        self.password_entry = ttk.Entry(login, show="*", width=15)
-        self.password_entry.grid(row=0, column=3, padx=8, sticky="ew")
-        ttk.Button(login, text="Bilgileri Kaydet", command=self.save_user_credentials).grid(row=0, column=4)
-        ttk.Separator(body).pack(fill="x", pady=12)
+        top = ctk.CTkFrame(body, fg_color="transparent")
+        top.grid(row=0, sticky="ew", pady=(0, 12))
+        self.state_dot = ui.label(top, "●", 12)
+        self.state_dot.pack(side="left", padx=(2, 7))
+        self.state_label = ui.label(top, "Otomasyon hazırlanıyor", weight="bold")
+        self.state_label.pack(side="left")
+        ui.button(top, "Bildirimler", self.open_settings_window, "quiet").pack(side="right")
+        ui.button(top, "Hesap", self.open_account_window, "quiet").pack(side="right", padx=4)
 
-        self.status_label = ttk.Label(body, text="Otomasyon hazırlanıyor", wraplength=640, justify="left")
-        self.status_label.pack(fill="x", pady=(0, 10))
-        actions = ttk.Frame(body)
-        actions.pack(fill="x", pady=(0, 6))
-        ttk.Label(actions, text="Ders programı", font="TkHeadingFont").pack(side="left")
-        for label, command in (("Şimdi Derse Gir", self.handle_manual_join),
-                               ("Derslerimi Getir (API)", self.open_course_selector)):
-            ttk.Button(actions, text=label, command=command).pack(side="right", padx=(5, 0))
+        hero = ctk.CTkFrame(body, fg_color=ui.BRAND)
+        hero.grid(row=1, sticky="ew")
+        hero.grid_columnconfigure(0, weight=1)
+        self.hero_eyebrow = ui.label(hero, size=14, color=ui.ON_BRAND)
+        self.hero_eyebrow.grid(row=0, column=0, sticky="ew", padx=20, pady=(16, 0))
+        self.hero_title = ui.label(hero, size=23, weight="bold", color=ui.ON_BRAND)
+        self.hero_title.grid(row=1, column=0, sticky="ew", padx=20, pady=2)
+        self.hero_detail = ui.label(hero, size=14, color=ui.ON_BRAND_MUTED)
+        self.hero_detail.grid(row=2, column=0, sticky="ew", padx=20, pady=(0, 18))
+        self.hero_button = ui.button(hero, "Derse Gir", self.handle_manual_join, "on_brand")
+        self.hero_button.configure(height=42, width=132)
+        self.hero_button.grid(row=0, rowspan=3, column=1, padx=(0, 20))
 
-        table = ttk.Frame(body)
-        table.pack(fill="both", expand=True)
-        self.lessons = ttk.Treeview(table, columns=("name", "day", "time", "repeat"),
-                                    show="headings", height=9, selectmode="browse")
-        for key, label, width in (("name", "Ders", 240), ("day", "Gün / tarih", 118),
-                                  ("time", "Saat", 110), ("repeat", "Tekrar", 156)):
-            self.lessons.heading(key, text=label, anchor="w")
-            self.lessons.column(key, width=width, anchor="w", stretch=key == "name")
-        scroll = ttk.Scrollbar(table, orient="vertical", command=self.lessons.yview)
-        self.lessons.configure(yscrollcommand=scroll.set)
-        scroll.pack(side="right", fill="y")
-        self.lessons.pack(fill="both", expand=True)
-        self.lessons.bind("<<TreeviewSelect>>", self._selection_changed)
-        self.lesson_mapping = {}
+        def wrap_hero(event):
+            width = hero.winfo_width() / hero._get_widget_scaling() - 212
+            for item in (self.hero_eyebrow, self.hero_title, self.hero_detail):
+                item.configure(wraplength=max(160, width))
+        hero.bind("<Configure>", wrap_hero)
 
-        edit = ttk.Frame(body)
-        edit.pack(fill="x", pady=(6, 10))
-        self.delete_button = ttk.Button(edit, text="Seçili Dersi Sil", command=self.delete_selected_lesson)
-        self.delete_button.pack(side="left")
-        self.delete_button.state(["disabled"])
+        self.activity_label = ui.label(body, size=12, color=ui.MUTED, wraplength=560)
+        self.activity_label.grid(row=2, sticky="ew", padx=4, pady=(8, 0))
+        self.activity_label.grid_remove()
 
-        ttk.Separator(body).pack(fill="x", pady=(0, 8))
-        options = ttk.Frame(body)
-        options.pack(fill="x")
+        heading = ctk.CTkFrame(body, fg_color="transparent")
+        heading.grid(row=3, sticky="ew", pady=(16, 8))
+        ui.label(heading, "Ders programı", 16, "bold").pack(side="left", padx=2)
+        ui.button(heading, "Derslerimi Getir", self.open_course_selector).pack(side="right")
+
+        self.lessons = ui.ScrollList(body)
+        self.lessons.grid(row=4, sticky="nsew")
+        self.lessons.grid_columnconfigure(0, weight=1)
+
+        bottom = ctk.CTkFrame(body, fg_color="transparent")
+        bottom.grid(row=5, sticky="ew", pady=(12, 0))
         self.awake_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(options, text="Ders sırasında uykuya geçmeyi önle", variable=self.awake_var,
-                        command=self._toggle_awake).pack(side="left")
-        ttk.Button(options, text="Bildirim Ayarları", command=self.open_settings_window).pack(side="right")
-        self.rehearse_button = ttk.Button(options, text="Çevrimdışı Prova", command=self.rehearse)
-        self.rehearse_button.pack(side="right", padx=6)
+        ctk.CTkSwitch(bottom, text="Ders sırasında bilgisayar uyumasın", variable=self.awake_var, onvalue=True,
+                      offvalue=False, command=self._toggle_awake).pack(side="left", padx=2)
+        self.rehearse_button = ui.button(bottom, "Çevrimdışı Prova", self.rehearse, "quiet")
+        self.rehearse_button.pack(side="right")
 
     def _toggle_awake(self):
         self.scheduler.keep_awake = self.awake_var.get()
 
     def rehearse(self):
-        self.rehearse_button.state(["disabled"])
+        ui.set_enabled(self.rehearse_button, False)
 
         def finish(ok, message):
-            self.rehearse_button.state(["!disabled"])
+            ui.set_enabled(self.rehearse_button, True)
             (self.show_info if ok else self.show_warning)("Çevrimdışı prova", message)
 
         def worker():
@@ -244,15 +252,32 @@ class AutomationApp:
     def _load_saved_credentials(self) -> None:
         username, password, self.webhook_url = load_credentials()
         self.telegram = load_telegram()
-        if username:
-            self.username_entry.delete(0, tk.END)
-            self.username_entry.insert(0, username)
-        if password:
-            self.password_entry.delete(0, tk.END)
-            self.password_entry.insert(0, password)
-
+        self._username, self._password = username, password
         if username and password:
             self.session_manager = YTUSessionManager(username, password)
+
+    def open_account_window(self) -> None:
+        window = self._account_window = ui.dialog(self.root, "Hesap")
+        body = ctk.CTkFrame(window, fg_color="transparent")
+        body.pack(fill="both", expand=True, padx=22, pady=20)
+        ui.label(body, "YTÜ Online girişi", 17, "bold").pack(fill="x")
+        ui.label(body, "Derslerinizi almak ve otomatik girmek için kullanılır.\n"
+                 "Parolanız bilgisayarınızın parola kasasında saklanır.", color=ui.MUTED).pack(fill="x", pady=(2, 14))
+        session = self.session_manager
+        entries = []
+        for title, value, hidden in (
+                ("Okul e-postası", session.username if session else self._username, False),
+                ("Şifre", session.password if session else self._password, True)):
+            ui.label(body, title).pack(fill="x")
+            entry = ctk.CTkEntry(body, width=360, height=36, show="•" if hidden else "")
+            entry.insert(0, value or "")
+            entry.pack(fill="x", pady=(2, 12))
+            entry.bind("<Return>", lambda event: self.save_user_credentials())
+            entries.append(entry)
+        self.username_entry, self.password_entry = entries
+        ui.button(body, "Kaydet", self.save_user_credentials, "primary").pack(side="right", pady=(6, 0))
+        ui.button(body, "İptal", window.destroy).pack(side="right", padx=8, pady=(6, 0))
+        entries[1 if entries[0].get() else 0].focus_set()
 
     def save_user_credentials(self) -> None:
         username = self.username_entry.get().strip()
@@ -289,6 +314,9 @@ class AutomationApp:
             return
         self.session_manager = session
         self._last_launch = ""
+        if self._account_window and self._account_window.winfo_exists():
+            self._account_window.destroy()
+        self._account_window = None
         self._update_status()
         if saved:
             self.show_info("Bilgi", "Bilgiler kaydedildi. Oturum ilk istekte doğrulanacak.")
@@ -306,9 +334,8 @@ class AutomationApp:
             self.show_info("Bilgi", "Giriş bilgileri kaydediliyor. Lütfen bekleyin.")
             return None
         session = self.session_manager
-        if not session or (self.username_entry.get().strip(), self.password_entry.get()) != (
-                session.username, session.password):
-            self.show_warning("Bilgiler kaydedilmedi", "Önce Bilgileri Kaydet düğmesine basın.")
+        if not session:
+            self.open_account_window()
             return None
         return session
 
@@ -319,31 +346,30 @@ class AutomationApp:
     # ── Settings Window ──────────────────────────────────────────────────────
 
     def open_settings_window(self) -> None:
-        window = tk.Toplevel(self.root)
-        window.title("Bildirim Ayarları")
-        window.resizable(False, False)
-        window.transient(self.root)
-        window.grab_set()
-        body = ttk.Frame(window, padding=16)
-        body.pack(fill="both", expand=True)
-        ttk.Label(body, text="Birini veya ikisini birden kullanabilirsiniz. Bir kanalı kapatmak için "
-                  "alanlarını boşaltıp kaydedin.", wraplength=500).pack(anchor="w", pady=(0, 10))
+        window = ui.dialog(self.root, "Bildirim Ayarları")
+        body = ctk.CTkFrame(window, fg_color="transparent")
+        body.pack(fill="both", expand=True, padx=20, pady=18)
+        ui.label(body, "Birini veya ikisini birden kullanabilirsiniz. Bir kanalı kapatmak için "
+                 "alanlarını boşaltıp kaydedin.", color=ui.MUTED, wraplength=500).pack(fill="x", pady=(0, 12))
 
         def section(title, help_text, labels, values):
-            frame = ttk.LabelFrame(body, text=title, padding=12)
-            frame.pack(fill="x", pady=(0, 12))
-            frame.columnconfigure(1, weight=1)
-            ttk.Label(frame, text=help_text, wraplength=470, justify="left").grid(
-                row=0, columnspan=2, sticky="w", pady=(0, 8))
+            card = ctk.CTkFrame(body)
+            card.pack(fill="x", pady=(0, 12))
+            frame = ctk.CTkFrame(card, fg_color="transparent")
+            frame.pack(fill="x", padx=16, pady=14)
+            frame.grid_columnconfigure(1, weight=1)
+            ui.label(frame, title, 15, "bold").grid(row=0, columnspan=2, sticky="w")
+            ui.label(frame, help_text, color=ui.MUTED, wraplength=460).grid(
+                row=1, columnspan=2, sticky="w", pady=(2, 10))
             entries = []
-            for row, (label, value, hidden) in enumerate(zip(labels, values, (True, False)), 1):
-                ttk.Label(frame, text=label).grid(row=row, column=0, sticky="w", padx=(0, 10))
-                entry = ttk.Entry(frame, width=44, show="*" if hidden else "")
+            for row, (label, value, hidden) in enumerate(zip(labels, values, (True, False)), 2):
+                ui.label(frame, label).grid(row=row, column=0, sticky="w", padx=(0, 12))
+                entry = ctk.CTkEntry(frame, width=360, height=34, show="•" if hidden else "")
                 entry.insert(0, value)
-                entry.grid(row=row, column=1, sticky="ew", pady=3)
+                entry.grid(row=row, column=1, sticky="ew", pady=4)
                 entries.append(entry)
-            buttons = ttk.Frame(frame)
-            buttons.grid(row=len(labels) + 1, column=1, sticky="e", pady=(6, 0))
+            buttons = ctk.CTkFrame(frame, fg_color="transparent")
+            buttons.grid(row=len(labels) + 2, column=1, sticky="e", pady=(8, 0))
             return entries, buttons
 
         (url_entry,), discord_buttons = section(
@@ -359,10 +385,10 @@ class AutomationApp:
             """Do network work off the Tk thread; ignore the answer if the window was closed."""
             def finish(result):
                 if window.winfo_exists():
-                    button.state(["!disabled"])
+                    ui.set_enabled(button, True)
                     done(result)
 
-            button.state(["disabled"])
+            ui.set_enabled(button, False)
             threading.Thread(target=lambda: self.ui_call(finish, work()), daemon=True).start()
 
         def test_discord():
@@ -425,43 +451,91 @@ class AutomationApp:
                 return
             window.destroy()
 
-        discord_test = ttk.Button(discord_buttons, text="Test Et", command=test_discord)
+        discord_test = ui.button(discord_buttons, "Test Et", test_discord)
         discord_test.pack(side="left")
-        find_button = ttk.Button(telegram_buttons, text="Sohbeti Bul", command=find)
-        find_button.pack(side="left", padx=(0, 6))
-        telegram_test = ttk.Button(telegram_buttons, text="Test Et", command=test_telegram)
+        find_button = ui.button(telegram_buttons, "Sohbeti Bul", find)
+        find_button.pack(side="left", padx=(0, 8))
+        telegram_test = ui.button(telegram_buttons, "Test Et", test_telegram)
         telegram_test.pack(side="left")
-        ttk.Button(body, text="Kaydet", command=save).pack(side="right")
-        ttk.Button(body, text="İptal", command=window.destroy).pack(side="right", padx=6)
+        ui.button(body, "Kaydet", save, "primary").pack(side="right")
+        ui.button(body, "İptal", window.destroy).pack(side="right", padx=8)
 
     # ── Lesson Management ────────────────────────────────────────────────────
 
     def refresh_lesson_list(self) -> None:
-        self.lessons.delete(*self.lessons.get_children())
-        self.lesson_mapping.clear()
+        self.lessons.clear()
         schedule = load_schedule()
-        now = datetime.datetime.now()
-        self._list_date = now.date()
-        for day in DAYS_CANONICAL:
-            for index, item in enumerate(schedule.get(day, [])):
-                when = DAY_TR_NAMES[day]
-                repeat = "Haftalık"
-                if item.get("date"):
-                    date = datetime.date.fromisoformat(item["date"])
-                    when = date.strftime("%d.%m.%Y")
-                    repeat = "Tek sefer" if date >= now.date() else "Geçti"
-                hour = item["hour"] + ("–" + item["end_time"] if item.get("end_time") else "")
-                row = self.lessons.insert("", "end", values=(item["desc"], when, hour, repeat))
-                self.lesson_mapping[row] = day, index, item
-        self._selection_changed()
+        today = datetime.date.today()
+        self._list_date = today
+        for weekday, day in enumerate(DAYS_CANONICAL):
+            entries = schedule.get(day, [])
+            if not entries:
+                continue
+            is_today = weekday == today.weekday()
+            ui.label(self.lessons, DAY_TR_NAMES[day] + (" · bugün" if is_today else ""), 12, "bold",
+                     ui.ACCENT if is_today else ui.MUTED).grid(sticky="w", padx=10, pady=(10, 2))
+            for index, lesson in enumerate(entries):
+                self._lesson_row(day, index, lesson, today)
+        if not self.lessons.winfo_children():
+            ui.label(self.lessons, "Henüz ders eklenmedi.\nDerslerimi Getir ile LMS'deki derslerinizi seçin.",
+                     color=ui.MUTED, justify="center", anchor="center").grid(sticky="ew", pady=44)
         self._update_status()
 
-    def _selection(self):
-        selected = self.lessons.selection()
-        return self.lesson_mapping.get(selected[0]) if selected else None
+    def _lesson_row(self, day: str, index: int, lesson: Dict, today: datetime.date) -> None:
+        row = ctk.CTkFrame(self.lessons, fg_color="transparent")
+        row.grid(sticky="ew", padx=(10, 4), pady=1)
+        row.grid_columnconfigure(1, weight=1)
+        date = datetime.date.fromisoformat(lesson["date"]) if lesson.get("date") else None
+        color = ui.MUTED if date and date < today else ui.TEXT
+        hour = lesson["hour"] + ("–" + lesson["end_time"] if lesson.get("end_time") else "")
+        ui.label(row, hour, width=100, color=color).grid(row=0, column=0, sticky="nw", pady=2)
+        name = ui.label(row, lesson["desc"], 14, color=color)
+        name.grid(row=0, column=1, sticky="ew", padx=8, pady=2)
+        if date:
+            text = f"{date:%d.%m.%Y} · " + ("geçti" if date < today else "tek sefer")
+            ui.label(row, text, 12, color=ui.MUTED).grid(row=1, column=1, sticky="w", padx=8, pady=(0, 4))
+        remove = ui.button(row, "Sil", lambda: self.delete_lesson(day, index, lesson), "danger")
+        remove.configure(width=52, height=28)
+        remove.grid(row=0, column=2, sticky="n", pady=2)
+        self.lessons.wrap(name, 218)
 
-    def _selection_changed(self, event=None):
-        self.delete_button.state(["!disabled" if self._selection() else "disabled"])
+    def _automation_state(self) -> Tuple[str, Tuple[str, str]]:
+        if self._saving:
+            return "Bilgiler kaydediliyor", ui.WARNING
+        if self._auth_blocked():
+            return "Otomasyon duraklatıldı", ui.DANGER
+        if not self.session_manager:
+            return "Giriş bekleniyor", ui.WARNING
+        if self.scheduler.is_running:
+            return "Otomasyon açık", ui.SUCCESS
+        return "Otomasyon durdu", ui.DANGER
+
+    def _hero(self) -> Tuple[str, str, str, str, object]:
+        """The one thing that matters now: eyebrow, title, detail, button text and its command."""
+        if self._auth_blocked() and not self._saving:
+            return ("Giriş doğrulanamadı", "Hesap bilgilerinizi kontrol edin",
+                    "Hesabınızın kilitlenmemesi için otomatik denemeler durdu.", "Hesabı Aç", self.open_account_window)
+        if not self.session_manager and not self._saving:
+            return ("Başlarken", "YTÜ hesabınızı ekleyin", "Otomasyon, giriş bilgilerinizle derslerinizi takip eder.",
+                    "Hesap Ekle", self.open_account_window)
+        lesson = self.scheduler.get_next_lesson()
+        if not lesson:
+            return ("Program boş", "Yaklaşan ders yok", "Derslerinizi LMS'den seçerek ekleyin.",
+                    "Ders Ekle", self.open_course_selector)
+        hour = lesson["hour"] + ("–" + lesson["end_time"] if lesson.get("end_time") else "")
+        day = lesson.get("day_label", "")
+        # Only promise automatic entry while the scheduler will really try it.
+        if lesson.get("launch"):
+            eyebrow = {"requested": "Derse giriş isteği Zoom'a gönderildi",
+                       "uncertain": "Zoom yanıt vermedi, derse girip girmediğinizi kontrol edin",
+                       "failed": "Zoom açılamadı, Derse Gir ile tekrar deneyin"}[lesson["launch"]]
+        elif not self.scheduler.is_running:
+            eyebrow = "Otomatik giriş durdu, uygulamayı yeniden başlatın"
+        elif lesson.get("is_now"):
+            eyebrow = "Ders bağlantısı bekleniyor, açılınca otomatik girilecek"
+        else:
+            eyebrow = f"{format_delta_time(lesson.get('delta_seconds', 0))} sonra derse otomatik girilecek"
+        return eyebrow, lesson.get("desc", ""), f"{day[:1].upper()}{day[1:]} {hour}", "Derse Gir", self.handle_manual_join
 
     def _update_status(self) -> None:
         """Periodic status indicator update running on Tk main thread."""
@@ -477,54 +551,25 @@ class AutomationApp:
             self._status_after_id = None
 
         try:
-            is_active = bool(self.scheduler and self.scheduler.is_running)
-            status_prefix = "● Otomasyon açık" if is_active else "○ Otomasyon durdu"
-            if self._saving:
-                status_prefix = "Bilgiler kaydediliyor"
-            elif self._auth_blocked():
-                status_prefix = "Giriş kontrolü gerekli · Otomasyon duraklatıldı"
-            elif not self.session_manager:
-                status_prefix = "Giriş bilgileri gerekli"
-
-            next_lesson = self.scheduler.get_next_lesson() if self.scheduler else None
-            if not next_lesson:
-                status_text = f"{status_prefix} · Yaklaşan ders yok"
+            state, color = self._automation_state()
+            self.state_label.configure(text=state)
+            self.state_dot.configure(text_color=color)
+            eyebrow, title, detail, action, command = self._hero()
+            self.hero_eyebrow.configure(text=eyebrow)
+            self.hero_title.configure(text=title)
+            self.hero_detail.configure(text=detail)
+            self.hero_button.configure(text=action, command=command)
+            self.activity_label.configure(text=self._last_launch)
+            if self._last_launch:
+                self.activity_label.grid()
             else:
-                desc = next_lesson.get("desc", "")
-                hour = next_lesson.get("hour", "")
-                if next_lesson.get("end_time"):
-                    hour += "–" + next_lesson["end_time"]
-                day_label = next_lesson.get("day_label", "")
-                is_now = next_lesson.get("is_now", False)
-                delta_sec = next_lesson.get("delta_seconds", 0)
-
-                if is_now:
-                    detail = f"Takip aralığı: {desc} · {hour}"
-                else:
-                    time_str = format_delta_time(delta_sec)
-                    if day_label == "bugün":
-                        detail = f"Sıradaki: {desc} · {hour} ({time_str})"
-                    elif day_label == "yarın":
-                        detail = f"Sıradaki: {desc} · yarın {hour} ({time_str})"
-                    else:
-                        detail = f"Sıradaki: {desc} · {day_label} {hour} ({time_str})"
-
-                status_text = f"{status_prefix} · {detail}"
-
-            if hasattr(self, "status_label"):
-                if self._last_launch:
-                    status_text += "\n" + self._last_launch
-                self.status_label.config(text=status_text)
+                self.activity_label.grid_remove()
         except Exception as e:
             logger.debug(f"Status update error: {e}")
         finally:
             self._status_after_id = self.root.after(30000, self._update_status)
 
-    def delete_selected_lesson(self) -> None:
-        selected = self._selection()
-        if not selected:
-            return
-        day, idx, lesson = selected
+    def delete_lesson(self, day: str, idx: int, lesson: Dict) -> None:
         if not messagebox.askyesno("Dersi sil", f"{lesson['desc']} · {lesson['hour']} kaydı silinsin mi?"):
             return
         try:
@@ -541,18 +586,17 @@ class AutomationApp:
         if not session:
             return
 
-        # Progress window on main thread
-        progress_window = tk.Toplevel(self.root)
-        progress_window.title("Dersler Yükleniyor...")
-        progress_window.geometry("300x100")
-        progress_window.transient(self.root)
-        progress_window.grab_set()
-
-        progress_label = tk.Label(progress_window, text="Dersler API'den çekiliyor...\nLütfen bekleyin.")
-        progress_label.pack(expand=True)
+        progress = ui.dialog(self.root, "Dersler yükleniyor")
+        ui.label(progress, "Dersleriniz LMS'den alınıyor…").pack(padx=28, pady=(24, 12))
+        bar = ctk.CTkProgressBar(progress, width=280, mode="indeterminate")
+        bar.pack(padx=28, pady=(0, 26))
+        bar.start()
 
         def on_done(courses, error):
-            progress_window.destroy()
+            if not progress.winfo_exists():
+                return
+            bar.stop()
+            progress.destroy()
             if not courses:
                 messagebox.showwarning("Dersler alınamadı", ERROR_MESSAGES.get(error, "Ders bulunamadı."))
             else:
@@ -568,85 +612,61 @@ class AutomationApp:
         threading.Thread(target=fetch_worker, daemon=True).start()
 
     def _show_course_selection_dialog(self, courses: List[Dict]) -> None:
-        selector_window = tk.Toplevel(self.root)
-        selector_window.title("Ders Seçimi - YILDIZ")
-        selector_window.geometry("700x450")
-        selector_window.transient(self.root)
-        selector_window.grab_set()
+        window = ui.dialog(self.root, "Ders Seçimi", width=620, height=480)
+        ui.label(window, "Otomatik girilecek dersleri seçin", 17, "bold").pack(fill="x", padx=20, pady=(18, 10))
+        buttons = ctk.CTkFrame(window, fg_color="transparent")
+        buttons.pack(side="bottom", fill="x", padx=20, pady=16)
+        listing = ui.ScrollList(window)
+        listing.pack(fill="both", expand=True, padx=20)
+        listing.grid_columnconfigure(1, weight=1)
+        choices: List[Tuple[tk.BooleanVar, Dict]] = []
 
-        tk.Label(
-            selector_window,
-            text="Otomatik katılmak istediğiniz dersleri seçin:",
-            font=("Arial", 11, "bold")
-        ).pack(pady=10)
+        def selected():
+            return [course for var, course in choices if var.get()]
 
-        # Scrollable container
-        canvas = tk.Canvas(selector_window)
-        scrollbar = tk.Scrollbar(selector_window, orient="vertical", command=canvas.yview)
-        scrollable_frame = tk.Frame(canvas)
+        def changed():
+            count = len(selected())
+            add_button.configure(text=f"Seçilenleri Ekle ({count})" if count else "Seçilenleri Ekle")
+            ui.set_enabled(add_button, count > 0)
 
-        scrollable_frame.bind(
-            "<Configure>",
-            lambda e: canvas.configure(scrollregion=canvas.bbox("all"))
-        )
-        canvas.create_window((0, 0), window=scrollable_frame, anchor="nw")
-        canvas.configure(yscrollcommand=scrollbar.set)
+        def add():
+            chosen = selected()
+            window.destroy()
+            self._fetch_and_add_schedules_async(chosen)
 
-        canvas.pack(side="left", fill="both", expand=True, padx=10)
-        scrollbar.pack(side="right", fill="y")
+        add_button = ui.button(buttons, "Seçilenleri Ekle", add, "primary")
+        add_button.pack(side="right")
+        ui.button(buttons, "İptal", window.destroy).pack(side="right", padx=8)
 
-        course_vars: Dict[str, Tuple[tk.BooleanVar, Dict]] = {}
-
-        for course in courses:
+        for row, course in enumerate(courses):
             var = tk.BooleanVar(value=False)
-            frame = tk.Frame(scrollable_frame)
-            frame.pack(fill="x", pady=2)
-
-            cb = tk.Checkbutton(frame, variable=var, anchor="w")
-            cb.pack(side="left")
-
-            label_text = course['name']
-            if course.get('code'):
-                label_text = f"[{course['code']}] {label_text}"
-            if course.get('instructor'):
-                label_text += f" ({course['instructor']})"
-
-            tk.Label(frame, text=label_text, anchor="w", wraplength=550).pack(side="left", fill="x")
-            course_vars[course['no']] = (var, course)
-
-        btn_frame = tk.Frame(selector_window)
-        btn_frame.pack(pady=10)
-
-        def on_add_selected():
-            selected = [data for var, data in course_vars.values() if var.get()]
-            if not selected:
-                messagebox.showwarning("Uyarı", "Hiç ders seçilmedi!")
-                return
-
-            selector_window.destroy()
-            self._fetch_and_add_schedules_async(selected)
-
-        ttk.Button(btn_frame, text="Seçilenleri Ekle", command=on_add_selected, width=15).pack(side="left", padx=5)
-        ttk.Button(btn_frame, text="İptal", command=selector_window.destroy, width=15).pack(side="left", padx=5)
+            box = ctk.CTkCheckBox(listing, text="", width=24, variable=var, onvalue=True, offvalue=False,
+                                  command=changed)
+            box.grid(row=row, column=0, sticky="n", padx=(10, 4), pady=8)
+            text = course["name"]
+            details = " · ".join(filter(None, (course.get("code"), course.get("instructor"))))
+            name = ui.label(listing, text + (f"\n{details}" if details else ""))
+            name.grid(row=row, column=1, sticky="ew", pady=8)
+            name.bind("<Button-1>", lambda event, box=box: box.toggle())
+            listing.wrap(name, 70)
+            choices.append((var, course))
+        changed()
 
     def _fetch_and_add_schedules_async(self, selected_courses: List[Dict]) -> None:
         session = self._saved_session()
         if not session:
             return
-        dialog = tk.Toplevel(self.root)
-        dialog.title("Ders saatlerini onayla")
-        dialog.transient(self.root)
-        dialog.grab_set()
-        body = ttk.Frame(dialog, padding=16)
-        body.pack(fill="both", expand=True)
-        status = ttk.Label(body, text="Ders saatleri LMS'den alınıyor…")
-        status.pack(anchor="w", pady=(0, 10))
-        summary = ScrolledText(body, wrap="word", height=14, width=60, font="TkDefaultFont",
-                               state="disabled", padx=8, pady=8)
+        dialog = ui.dialog(self.root, "Ders saatlerini onayla", width=560, height=420)
+        body = ctk.CTkFrame(dialog, fg_color="transparent")
+        body.pack(fill="both", expand=True, padx=20, pady=18)
+        status = ui.label(body, "Ders saatleri LMS'den alınıyor…")
+        status.pack(fill="x", pady=(0, 10))
+        buttons = ctk.CTkFrame(body, fg_color="transparent")
+        buttons.pack(side="bottom", fill="x", pady=(12, 0))
+        close_button = ui.button(buttons, "Kapat", dialog.destroy)
+        close_button.pack(side="right")
+        summary = ctk.CTkTextbox(body, wrap="word", font=ui.font(13), state="disabled")
         summary.pack(fill="both", expand=True)
-        buttons = ttk.Frame(body)
-        buttons.pack(fill="x", pady=(10, 0))
-        ttk.Button(buttons, text="Kapat", command=dialog.destroy).pack(side="left")
 
         def finish(preview):
             if not dialog.winfo_exists():
@@ -655,16 +675,18 @@ class AutomationApp:
                 dialog.destroy()
                 self.show_error("Ders saatleri alınamadı", "LMS ve yerel programı kontrol edin. Kayıtlar değişmedi.")
                 return
-            status.config(text="Yalnızca onayladığınızda program güncellenecek." if preview.changed
-                          else "Kontrol tamamlandı.")
-            summary.config(state="normal")
+            status.configure(text="Yalnızca onayladığınızda program güncellenecek." if preview.changed
+                             else "Kontrol tamamlandı.")
+            summary.configure(state="normal")
             summary.insert("1.0", preview.summary)
-            summary.config(state="disabled")
+            summary.configure(state="disabled")
             if preview.changed:
                 def apply():
                     dialog.destroy()
                     self._apply_preview(preview)
-                ttk.Button(buttons, text="Değişiklikleri uygula", command=apply).pack(side="right")
+                close_button.configure(text="Vazgeç")
+                ui.button(buttons, "Değişiklikleri uygula", apply, "primary").pack(
+                    side="right", padx=(8, 0), before=close_button)
 
         def worker():
             try:
@@ -698,7 +720,7 @@ class AutomationApp:
 
     def _conflict(self, lesson, priority):
         message = (f"{priority['desc']} öncelikli. Dersinizin süresi içinde öncelik kalkarsa tekrar denenecek. "
-                   "Elle açmak için listeden dersi seçin.")
+                   "Elle açmak için Derse Gir'e basın.")
         self.ui_call(self._display_result, lesson["desc"], message)
         send_notification(self._channels, "Ders çakışması", message, COLOR_WARNING,
                           lesson["desc"], lesson["hour"])
@@ -715,15 +737,24 @@ class AutomationApp:
             return
 
         if len(candidates) > 1:
-            selected = self._selection()
-            candidates = [(date, item) for date, item in candidates if selected and item == selected[2]]
-            if len(candidates) != 1:
-                self.show_warning("Ders seçin", "Birden fazla uygun ders var. Açmak istediğiniz dersi listeden seçin.")
-                return
-            if not messagebox.askyesno("Ders seçimi", f"{candidates[0][1]['desc']} açılsın mı?"):
-                return
+            self._choose_lesson(candidates)
+        else:
+            self._open_lesson(*candidates[0])
 
-        start, entry = candidates[0]
+    def _choose_lesson(self, candidates: List[Tuple[datetime.datetime, Dict]]) -> None:
+        window = ui.dialog(self.root, "Ders seçin")
+        ui.label(window, "Hangi derse girmek istiyorsunuz?", 16, "bold").pack(fill="x", padx=20, pady=(18, 10))
+
+        def choose(start, entry):
+            window.destroy()
+            self._open_lesson(start, entry)
+
+        for start, entry in candidates:
+            ui.button(window, f"{entry['hour']}   {entry['desc']}", lambda s=start, e=entry: choose(s, e),
+                      anchor="w").pack(fill="x", padx=20, pady=3)
+        ui.button(window, "İptal", window.destroy, "quiet").pack(side="right", padx=20, pady=(8, 16))
+
+    def _open_lesson(self, start: datetime.datetime, entry: Dict) -> None:
         name = entry["desc"]
 
         def finish(result):
@@ -753,7 +784,7 @@ class AutomationApp:
         return result
 
     def _display_result(self, name: str, message: str) -> None:
-        self._last_launch = f"Son işlem · {name} · {message}"
+        self._last_launch = f"{datetime.datetime.now():%H:%M} · {name} · {message}"
         self._update_status()
 
     def _on_notify_error(self, course_name: str, hour: str, reason: str) -> None:
@@ -776,7 +807,7 @@ class AutomationApp:
             "Giriş Başarısız (Hesap Koruması)",
             "Giriş bilgileri doğrulanamadı.\n\n"
             "Üniversite hesabınızın kilitlenmesini önlemek için otomatik denemeler durduruldu.\n"
-            "Lütfen bilgilerinizi kontrol edip 'Bilgileri Kaydet' butonuyla güncelleyin."
+            "Lütfen bilgilerinizi kontrol edip Hesap penceresinden yeniden kaydedin."
         )
 
     def on_close(self) -> None:
@@ -798,7 +829,8 @@ class AutomationApp:
 
 def main() -> None:
     setup_logging()
-    root = tk.Tk()
+    ctk.set_appearance_mode("system")
+    root = ctk.CTk()
     app = AutomationApp(root)
     root.mainloop()
 

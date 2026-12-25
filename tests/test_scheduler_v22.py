@@ -41,6 +41,11 @@ class SchedulerV22Tests(unittest.TestCase):
         self.engine.notify_missed_callback.assert_called_once()
         self.join.assert_called_once()
 
+    def test_next_lesson_reports_its_launch(self):
+        self.assertEqual(self.engine.get_next_lesson(self.now)["launch"], "")
+        self.check(0)
+        self.assertEqual(self.engine.get_next_lesson(self.now)["launch"], "requested")
+
     def test_dated_lesson_beyond_week(self):
         other = {"hour": "08:00", "desc": "B", "date": "2026-10-26"}
         self.schedule["Monday"] = [other]

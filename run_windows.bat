@@ -1,7 +1,7 @@
 @echo off
 REM ============================================================
 REM  YILDIZ Ders Otomasyonu - Windows Baslatici
-REM  v2.3.0 (self-healing: venv yolu bagimliligi yok)
+REM  v2.4.0 (self-healing: venv yolu bagimliligi yok)
 REM ============================================================
 REM
 REM Not: bu betik sanal ortami (venv) "call activate" ile AKTIF ETMEZ.
@@ -45,7 +45,7 @@ goto usage
 
 :after_args
 echo ========================================
-echo  YILDIZ Ders Otomasyonu v2.3.0
+echo  YILDIZ Ders Otomasyonu v2.4.0
 echo ========================================
 echo.
 
@@ -188,7 +188,7 @@ REM      "pip show" yerine gercek import denemesi kullanilir.
 REM ------------------------------------------------------------
 :deps_check
 echo [INFO] Bagimliliklar kontrol ediliyor...
-"%VENV_PY%" -c "import requests, bs4, lxml, urllib3, keyring" >nul 2>&1
+"%VENV_PY%" -c "import requests, bs4, lxml, urllib3, keyring, customtkinter" >nul 2>&1
 if not errorlevel 1 (
     echo [OK] Bagimliliklar hazir
     goto deps_done
@@ -205,7 +205,7 @@ if errorlevel 1 (
     exit /b 1
 )
 
-"%VENV_PY%" -c "import requests, bs4, lxml, urllib3, keyring" >nul 2>&1
+"%VENV_PY%" -c "import requests, bs4, lxml, urllib3, keyring, customtkinter" >nul 2>&1
 if errorlevel 1 (
     echo [HATA] Bagimliliklar kuruldu ama yuklenemiyor.
     echo [HATA] '%VENV_DIR%' klasorunu silip tekrar deneyin.

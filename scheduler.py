@@ -496,5 +496,8 @@ class LessonScheduler:
                     "desc": slot.lesson.get("desc", ""),
                     "delta_seconds": max(0, int(delta)),
                     "is_now": delta <= self.join_before_sec,
+                    "launch": ("requested" if slot.key in self.joined_keys else
+                               "uncertain" if slot.key in self.uncertain_keys else
+                               "failed" if self._launch_failures.get(slot.key, 0) >= MAX_LAUNCH_FAILURES else ""),
                 }
         return None

@@ -13,7 +13,7 @@ from typing import Optional
 
 # ── App Info ─────────────────────────────────────────────────────────────────
 APP_NAME = "YILDIZ Ders Otomasyonu"
-APP_VERSION = "v2.3.0"
+APP_VERSION = "v2.4.0"
 
 # ── Paths ────────────────────────────────────────────────────────────────────
 BASE_DIR = Path(__file__).parent.absolute()

@@ -520,6 +520,8 @@ class TestLessonScheduler(unittest.TestCase):
         self.assertEqual(format_delta_time(720), "12 dk")
         self.assertEqual(format_delta_time(3900), "1 sa 05 dk")
         self.assertEqual(format_delta_time(3600), "1 sa 00 dk")
+        self.assertEqual(format_delta_time(86400), "1 gün")
+        self.assertEqual(format_delta_time(155 * 3600), "6 gün 11 sa")
 
 
 if __name__ == "__main__":
