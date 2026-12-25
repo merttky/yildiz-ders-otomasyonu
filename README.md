@@ -1,28 +1,31 @@
-# YILDIZ Ders Otomasyonu v2.1.0
+# YILDIZ Ders Otomasyonu v2.2.0
 
 Yıldız Teknik Üniversitesi LMS üzerindeki ders bağlantılarını takip eden ve Zoom’u başlatan masaüstü uygulaması.
 
-Selenium gerektirmez. Üniversitenin LMS hizmetinden aldığı ders saatlerine göre Zoom’u başlatır.
+Uygulama ders saatinde Zoom’a açma isteği gönderir. Toplantıya kabul edildiğinizi veya yoklamanın işlendiğini doğrulayamaz.
 
----
+## v2.2 ile programı yönetme
 
-## 🚀 Özellikler
+- **Programı Karşılaştır** düğmesi, LMS numarası kayıtlı derslerin gün ve saatlerini siz istediğinizde kontrol eder. Önizlemede eklenen, değişen ve kaldırılacak saatleri inceleyin. **Değişiklikleri uygula** ile kaydedin. **Kapat** ile çıkarsanız program aynı kalır.
+- **Tek ders atlama** için haftalık dersin satırını seçin ve **Atla** düğmesindeki tarihi kontrol edin. **Geri al** ile o tarihi yeniden etkinleştirebilirsiniz. Gün değişirse eski atlama tarihi yeni güne uygulanmaz.
+- **Telafi ekle** ile seçili ders için tek seferlik bir tarih (GG.AA.YYYY), başlangıç ve bitiş saati girin. Bitiş aynı gün olmalıdır. Telafi eklemek haftalık dersi iptal etmez.
+- **Çevrimdışı Prova**, örnek bir dersle bağlantı beklemeyi, Zoom bağlantısının dönüşümünü ve tekrar açma engelini sınar. Prova kendi geçici dosyalarını kullanır, LMS’ye bağlanmaz, Zoom’u açmaz ve Discord’a mesaj göndermez. Normal otomasyon çalışmayı sürdürür.
 
-- **Tarayıcısız & Hafif:** Selenium gerektirmez, doğrudan hafif HTTP API kullanır; arka planda sessizce ve minimum kaynakla çalışır.
-- **Otomatik Ders Çekme:** "Derslerimi Getir" butonuyla seçtiğiniz derslerin bulunan saatlerini programa ekler. Değişen veya eski saatleri listeden kontrol edip silin.
-- **Ders takibi** Ders saatinde uygun oturumu bulup Zoom’a açma isteği gönderir. Toplantıya kabul ve yoklama doğrulanamaz.
-- **Canlı Durum Göstergesi:** Arka plandaki durumu ve sıradaki dersi arayüzde anlık gösterir.
-- **Discord Bildirimleri (Opsiyonel):** Bağlantı beklenirken, açma isteği gönderildiğinde veya işlem başarısız olduğunda bildirim gönderir.
-- **Güvenli:** Yeni parolalar ve Discord webhook adresleri işletim sisteminin kasasına (Keychain / Credential Manager) kaydedilir.
+Mevcut haftalık programınızı kullanmaya devam edebilirsiniz. LMS’de tek bir gelecek tarihi görünen yeni saat, tek seferlik önerilir. Yalnızca yakın geçmişte görünen saatler haftalık önerilebilir. Önizlemedeki tekrar türlerini ve kaldırılacak saatleri onaylamadan önce kontrol edin. LMS boş ya da okunamayan bir yanıt verirse ilgili dersin kayıtları korunur.
 
----
+## Ders takibi
 
-## v2.1 kullanım notları
+- Uygulama, dersten 10 dakika önce başlayıp 5 dakika önce sona eren aralıkta bir kez LMS oturumunu, ders eşleşmesini ve standart konumlardaki Zoom kurulumunu kontrol eder. Sorun varsa arayüzde ve ayarlıysa Discord’da uyarı verir.
+- Otomatik takip dersten 5 dakika önce, **Şimdi Derse Gir** ise 15 dakika önce etkinleşir. İkisi de kayıtlı bitiş saatinde sona erer. Bitişi bilinmeyen eski derslerde başlangıçtan itibaren otomatik takip 45 dakika, elle açma 60 dakika sürer.
+- Çakışmada önce başlayan ders, başlangıçlar aynıysa listedeki ilk ders önceliklidir. Bağlantı hâlâ bulunamamışsa ikinci ders kendi başlangıcında denenebilir. İlk ders için açma isteği gönderilmişse ikinci ders, ilk ders bittikten sonra hâlâ devam ediyorsa denenir. Elle seçim için ilgili satırı seçip **Şimdi Derse Gir** düğmesine basın ve seçiminizi onaylayın.
+- **Ders sırasında uykuya geçmeyi önle** seçeneği her açılışta kapalıdır. Açarsanız macOS ve Windows’ta dersten 10 dakika öncesinden otomatik takibin sonuna kadar bilgisayarın boşta kalınca uyumasını önlemeye çalışır. Uyuyan bilgisayarı uyandırmaz. Dizüstü bilgisayarın kapağını açık bırakın.
+
+## Hesap ve bağlantı sorunları
 
 - **Bilgileri Kaydet** düğmesi, formdaki bilgileri otomasyonun kullanımına alır. LMS girişi ilk istekte doğrulanır. Kasa kaydı başarısızsa uyarı gösterilir. Parolayı yeniden başlatınca tekrar girmeniz gerekebilir.
 - Önceki sürümün yerel parola ve webhook kayıtları okunabilir. Bunları kasaya taşımak için giriş bilgilerini ve webhook ayarını ayrı ayrı yeniden kaydedin. Eski arşivler, yedekler ve loglar otomatik silinmez. Proje klasörünüzü kişisel dosyalarla birlikte paylaşmayın. Oturum çerezleri yerel önbellekte tutulur.
 - Ağ ve sunucu hataları sonrasında otomasyon takip süresi içinde yeniden dener. Kesin giriş reddinde veya üç belirsiz giriş yanıtından sonra bilgiler kontrol edilip yeniden kaydedilene kadar giriş denemeleri durur.
-- Otomatik takip dersten 5 dakika önce başlar ve başlangıçtan 45 dakika sonra sona erer. Boş program sonucu için saat eklenmez. Tanımlanamayan oturumlar ve doğrulanamayan Zoom adresleri otomatik açılmaz. Program numarası olmayan eski kayıtlarda ders adı benzersiz ve tam eşleşmelidir. Kısaltılmış adları olan dersleri listeden yeniden ekleyin.
+- Boş program sonucu için saat eklenmez. Tanımlanamayan oturumlar ve doğrulanamayan Zoom adresleri otomatik açılmaz. Program numarası olmayan eski kayıtlarda ders adı benzersiz ve tam eşleşmelidir. Kısaltılmış adları olan dersleri listeden yeniden ekleyin.
 - Zoom yanıt vermezse aynı ders tekrar otomatik açılmaz. Tarayıcı açıldığında onay gerekebilir. **Şimdi Derse Gir** ile açma isteğini onaylayarak tekrarlayabilirsiniz. Kesin başlatma hatalarında otomasyon aynı oturumda en fazla üç kez dener.
 
 ## ⚡ Kurulum ve Çalıştırma
@@ -56,16 +59,10 @@ Mikrofon ve kameranın yanlışlıkla açılmasını önlemek için Zoom ayarlar
 
 ## 📖 Kullanım Rehberi
 
-1. **Giriş Bilgileri:**  
-   Okul e-postanızı (`ogrenci@std.yildiz.edu.tr`) ve şifrenizi girip **"Bilgileri Kaydet"** butonuna basın.
-2. **Dersleri Ekleme:**  
-   **"Derslerimi Getir (API)"** butonuna tıklayın, gelen listeden derslerinizi seçip **"Seçilenleri Ekle"** deyin. Günler ve saatler otomatik eklenir.
-3. **Otomasyon:**  
-   Uygulamayı açık bırakmanız yeterlidir. Ders saatinde Zoom otomatik başlatılır. *(Önemli: Bilgisayarınızın uykuya geçmesini engelleyin, aksi halde ders saatinde kaçırılır.)*
-4. **Anlık Katılım:**  
-   **"Şimdi Derse Gir"** düğmesi, dersten 15 dakika önce başlayıp ders başlangıcından 60 dakika sonrasına kadar en yakın dersin bağlantısını arar.
-5. **Discord Bildirimi (İsteğe Bağlı):**  
-   **"Ayarlar (Webhook)"** sekmesinden Discord Webhook adresinizi ekleyerek ders durumlarını telefonunuza bildirim olarak alabilirsiniz.
+1. Okul e-postanızı ve şifrenizi girip **Bilgileri Kaydet** düğmesine basın.
+2. **Derslerimi Getir (API)** ile derslerinizi seçin. **Seçilenleri Ekle** düğmesine basın ve önizlemeyi kontrol edip **Değişiklikleri uygula** ile kaydedin.
+3. İsterseniz **Ayarlar (Webhook)** penceresinden Discord bildirimlerini açın. Bağlantı bekleme, ders çakışması ve açma isteğinin sonucu gibi durumları buradan takip edebilirsiniz.
+4. Uygulamayı açık, bilgisayarı uyanık ve internete bağlı bırakın.
 
 ---
 

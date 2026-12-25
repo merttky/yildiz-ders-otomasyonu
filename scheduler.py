@@ -28,9 +28,13 @@ from schedule_store import (
     DAY_TR_NAMES,
     get_current_day,
     load_schedule,
+    lessons_for_date,
 )
 
+from sleep_guard import SleepGuard
+
 logger = logging.getLogger(__name__)
+MAX_LAUNCH_FAILURES = 3
 
 
 @dataclass
@@ -39,6 +43,14 @@ class JoinResult:
     success: bool
     status: str = "LINK_NOT_FOUND"
     message: str = ""
+
+
+@dataclass
+class _Slot:
+    lesson: Dict
+    start: datetime.datetime
+    end: datetime.datetime
+    key: str
 
 
 class LessonScheduler:
@@ -62,7 +74,16 @@ class LessonScheduler:
         today: Callable[[], datetime.date] = datetime.date.today,
         auth_blocked: Callable[[], bool] = lambda: False,
         notify_error_callback: Optional[Callable[[str, str, str], None]] = None,
+        preflight_callback: Optional[Callable[[Dict], None]] = None,
+        notify_conflict_callback: Optional[Callable[[Dict, Dict], None]] = None,
+        keep_awake: bool = False,
     ):
+        self.keep_awake = keep_awake
+        self._sleep_guard = SleepGuard()
+        self.preflight_callback = preflight_callback
+        self.notify_conflict_callback = notify_conflict_callback
+        self._preflight_keys: Set[str] = set()
+        self._conflict_keys: Set[str] = set()
         self.auth_blocked = auth_blocked
         self.notify_error_callback = notify_error_callback
         self.join_callback = join_callback
@@ -209,6 +230,8 @@ class LessonScheduler:
 
             previous_count = len(self.joined_keys) + len(self.uncertain_keys)
             self.uncertain_keys = filter_set(self.uncertain_keys)
+            self._preflight_keys = filter_set(self._preflight_keys)
+            self._conflict_keys = filter_set(self._conflict_keys)
             self.joined_keys = filter_set(self.joined_keys)
             self.notified_waiting_keys = filter_set(self.notified_waiting_keys)
             self.notified_still_waiting_keys = filter_set(self.notified_still_waiting_keys)
@@ -234,7 +257,7 @@ class LessonScheduler:
         now: datetime.datetime
     ) -> Tuple[bool, float]:
         """
-        Checks if current time is within [start - join_before, start + join_after].
+        Checks if current time is within [start - join_before, start + join_after).
         Returns (in_window, diff_seconds).
         Negative diff = before start time; Positive diff = after start time.
         """
@@ -245,7 +268,7 @@ class LessonScheduler:
             return False, 0.0
 
         diff_seconds = (now - lesson_dt).total_seconds()
-        in_window = (-self.join_before_sec <= diff_seconds <= self.join_after_sec)
+        in_window = (-self.join_before_sec <= diff_seconds < self.join_after_sec)
         return in_window, diff_seconds
 
     def attempt(self, lesson: Dict, now: datetime.datetime, reopen: bool = False) -> JoinResult:
@@ -256,7 +279,9 @@ class LessonScheduler:
             key = self.build_lesson_key(now.date().isoformat(), get_current_day(now), lesson)
             if not reopen and (key in self.joined_keys or key in self.uncertain_keys):
                 return JoinResult(False, "ALREADY", "Bu ders için daha önce açma isteği gönderildi.")
-            result = self.join_callback(lesson)
+            # Give the launcher the occurrence date even for weekly lessons.
+            # A join window can straddle midnight. Keep the stored entry weekly.
+            result = self.join_callback(dict(lesson, date=now.date().isoformat()))
             if isinstance(result, bool):
                 result = JoinResult(result, "SUCCESS" if result else "LINK_NOT_FOUND")
             if result.success:
@@ -280,34 +305,86 @@ class LessonScheduler:
             except Exception:
                 logger.warning("Notification failed")
 
+    def _slots(self, schedule, date, tz):
+        day = get_current_day(date)
+        for lesson in sorted(lessons_for_date(schedule, date), key=lambda item: item["hour"]):
+            start = datetime.datetime.combine(date, datetime.time.fromisoformat(lesson["hour"]), tz)
+            if lesson.get("end_time"):
+                end = datetime.datetime.combine(date, datetime.time.fromisoformat(lesson["end_time"]), tz)
+            else:
+                end = start + datetime.timedelta(seconds=self.join_after_sec)
+            yield _Slot(lesson, start, end, self.build_lesson_key(date.isoformat(), day, lesson))
+
+    def _preflight(self, slot: _Slot, diff: float) -> None:
+        if (self.preflight_callback and -600 <= diff < -300
+                and slot.key not in self._preflight_keys and not self.auth_blocked()):
+            self._preflight_keys.add(slot.key)
+            # A slow connectivity check must never delay the join loop.
+            try:
+                threading.Thread(target=self._notify, args=(self.preflight_callback, slot.lesson.copy()),
+                                 name="LessonPreflight", daemon=True).start()
+            except RuntimeError:
+                logger.warning("Could not start lesson preflight")
+
     def check_and_trigger(self, now: Optional[datetime.datetime] = None) -> List[Dict]:
         current = now or datetime.datetime.now()
-        day = get_current_day(current)
         self.prune_old_keys(current.date())
+        schedule = load_schedule(self.schedule_file)
+        # Include catch-up and preflight windows crossing midnight.
+        slots = [slot for offset in (-1, 0, 1)
+                 for slot in self._slots(schedule, current.date() + datetime.timedelta(days=offset),
+                                         current.tzinfo)]
+        self._sleep_guard.update(self.keep_awake and any(
+            slot.start - datetime.timedelta(minutes=10) <= current < slot.end for slot in slots
+        ))
         triggered = []
-        for lesson in load_schedule(self.schedule_file).get(day, []):
+        # Respect existing launches, including a manual choice of a later lesson.
+        occupied = [slot for slot in slots if current < slot.end
+                    and (slot.key in self.joined_keys or slot.key in self.uncertain_keys)]
+        pending = []
+        for slot in slots:
+            lesson, key = slot.lesson, slot.key
             hour, name = lesson["hour"], lesson.get("desc", "")
-            key = self.build_lesson_key(current.date().isoformat(), day, lesson)
-            if key in self.joined_keys or key in self.uncertain_keys:
-                continue
-
-            in_window, diff = self.is_lesson_in_window(hour, current)
-            if not in_window:
-                if (diff > self.join_after_sec and key in self.last_attempt_timestamps
+            recorded = key in self.joined_keys or key in self.uncertain_keys
+            diff = (current - slot.start).total_seconds()
+            if current >= slot.end:
+                if (not recorded and key in self.last_attempt_timestamps
                         and key not in self.notified_missed_keys):
                     self.notified_missed_keys.add(key)
                     reason = self._last_errors.get(key) or "Takip süresinde Zoom başlatılamadı."
                     self._notify(self.notify_missed_callback, name, hour, reason)
                 continue
 
-            if self.auth_blocked() or self._launch_failures.get(key, 0) >= 3:
+            if recorded:
+                continue
+            self._preflight(slot, diff)
+            if diff < -self.join_before_sec:
+                continue
+            if self.auth_blocked() or self._launch_failures.get(key, 0) >= MAX_LAUNCH_FAILURES:
+                continue
+            # Give a pending launch priority only during the next lesson's early
+            # window. Once it starts, only confirmed or uncertain launches block it.
+            blockers = occupied + pending if diff < 0 else occupied
+            priority = next((other for other in blockers
+                             if slot.start < other.end and other.start < slot.end), None)
+            if priority:
+                if key not in self._conflict_keys:
+                    self._conflict_keys.add(key)
+                    self._notify(self.notify_conflict_callback, lesson, priority.lesson)
                 continue
             timestamp = time.monotonic()
             previous = self.last_attempt_timestamps.get(key)
             if previous is not None and timestamp - previous < self.retry_interval_sec:
+                pending.append(slot)
                 continue
 
-            result = self.attempt(lesson, current)
+            result = self.attempt(lesson, slot.start)
+            if result.status == "LAUNCH_FAILED":
+                self._launch_failures[key] = self._launch_failures.get(key, 0) + 1
+            if result.success or result.status in ("ALREADY", "UNKNOWN"):
+                occupied.append(slot)
+            elif self._launch_failures.get(key, 0) < MAX_LAUNCH_FAILURES:
+                pending.append(slot)
             if result.status in ("ALREADY", "BUSY"):
                 continue
             self.last_attempt_timestamps[key] = timestamp
@@ -328,8 +405,6 @@ class LessonScheduler:
                     self.notified_still_waiting_keys.add(key)
                     self._notify(self.notify_still_waiting_callback, name, hour, int(diff // 60))
             else:
-                if result.status == "LAUNCH_FAILED":
-                    self._launch_failures[key] = self._launch_failures.get(key, 0) + 1
                 if self._last_errors.get(key) != result.message:
                     self._notify(self.notify_error_callback, name, hour, result.message)
                 self._last_errors[key] = result.message
@@ -342,13 +417,17 @@ class LessonScheduler:
             f"window=[-{self.join_before_sec // 60}m, +{self.join_after_sec // 60}m], "
             f"retry={self.retry_interval_sec}s)"
         )
-        while not self._stop_event.is_set():
-            try:
-                self.check_and_trigger()
-            except Exception as e:
-                logger.error(f"Scheduler loop error: {e}", exc_info=True)
+        try:
+            while not self._stop_event.is_set():
+                try:
+                    self.check_and_trigger()
+                except Exception as e:
+                    self._sleep_guard.update(False)
+                    logger.error(f"Scheduler loop error: {e}", exc_info=True)
 
-            self._stop_event.wait(self.check_interval)
+                self._stop_event.wait(self.check_interval)
+        finally:
+            self._sleep_guard.update(False)
 
         logger.info("Scheduler loop terminated")
 
@@ -370,7 +449,9 @@ class LessonScheduler:
     def stop(self) -> None:
         """Stops background scheduler thread."""
         self._stop_event.set()
-        if self._thread and self._thread.is_alive():
+        if self._thread is None:
+            self._sleep_guard.update(False)
+        elif self._thread is not threading.current_thread() and self._thread.is_alive():
             self._thread.join(timeout=3)
 
     @property
@@ -380,107 +461,44 @@ class LessonScheduler:
             return bool(self._thread and self._thread.is_alive())
 
     def get_next_lesson(self, now: Optional[datetime.datetime] = None) -> Optional[Dict]:
-        """
-        Pure function finding the currently ongoing or upcoming next lesson.
-        Does not perform network calls or disk writes.
-        Returns None if schedule is completely empty.
-
-        Returned dictionary structure:
-        {"day": str, "day_label": str, "hour": str, "desc": str, "delta_seconds": int, "is_now": bool}
-        """
-        current_dt = now or datetime.datetime.now()
+        """Find the earliest ongoing or upcoming occurrence without scanning distant dates."""
+        current = now or datetime.datetime.now()
+        today = current.date()
         schedule = load_schedule(self.schedule_file)
-        if not schedule:
-            return None
-
-        today_canonical = get_current_day(current_dt)
-
-        def _parse_time(hour_str: str) -> Optional[Tuple[int, int]]:
-            try:
-                parts = hour_str.strip().split(":")
-                return int(parts[0]), int(parts[1])
-            except Exception:
-                return None
-
-        def _sort_key(lesson: Dict) -> Tuple[int, int]:
-            t = _parse_time(lesson.get("hour", ""))
-            return t if t is not None else (99, 99)
-
-        # 1. Check today's lessons
-        today_lessons = sorted(schedule.get(today_canonical, []), key=_sort_key)
-
-        # 1a. Check for currently ongoing lesson within attendance window
-        for lesson in today_lessons:
-            hour = lesson.get("hour", "")
-            in_win, diff = self.is_lesson_in_window(hour, current_dt)
-            if in_win:
-                t = _parse_time(hour)
-                if t:
-                    lesson_dt = current_dt.replace(hour=t[0], minute=t[1], second=0, microsecond=0)
-                    delta = int((lesson_dt - current_dt).total_seconds())
-                    delta_seconds = max(0, delta)
+        candidates = {today - datetime.timedelta(days=1), today}
+        week = datetime.timedelta(days=7)
+        for weekday, day in enumerate(DAYS_CANONICAL):
+            for lesson in schedule.get(day, []):
+                if lesson.get("date"):
+                    date = datetime.date.fromisoformat(lesson["date"])
+                    if date > today:
+                        candidates.add(date)
                 else:
-                    delta_seconds = 0
+                    # Today is already covered, including any remaining lessons.
+                    date = today + datetime.timedelta(days=(weekday - today.weekday()) % 7 or 7)
+                    skipped = set(lesson.get("skip_dates", []))
+                    while date.isoformat() in skipped:
+                        date += week
+                    candidates.add(date)
 
+        for date in sorted(candidates):
+            for slot in self._slots(schedule, date, current.tzinfo):
+                if current >= slot.end:
+                    continue
+                day = get_current_day(date)
+                offset = (date - today).days
+                label = {-1: "dün", 0: "bugün", 1: "yarın"}.get(offset, DAY_TR_NAMES[day])
+                if offset >= 7:
+                    label = f"{label} ({date:%d.%m.%Y})"
+                delta = (slot.start - current).total_seconds()
                 return {
-                    "day": today_canonical,
-                    "day_label": "bugün",
-                    "hour": hour,
-                    "desc": lesson.get("desc", ""),
-                    "delta_seconds": delta_seconds,
-                    "is_now": True,
+                    "day": day,
+                    "day_label": label,
+                    "date": date.isoformat(),
+                    "hour": slot.lesson["hour"],
+                    "end_time": slot.lesson.get("end_time"),
+                    "desc": slot.lesson.get("desc", ""),
+                    "delta_seconds": max(0, int(delta)),
+                    "is_now": delta <= self.join_before_sec,
                 }
-
-        # 1b. Check for upcoming lesson later today
-        for lesson in today_lessons:
-            hour = lesson.get("hour", "")
-            t = _parse_time(hour)
-            if not t:
-                continue
-            lesson_dt = current_dt.replace(hour=t[0], minute=t[1], second=0, microsecond=0)
-            if lesson_dt > current_dt:
-                delta = int((lesson_dt - current_dt).total_seconds())
-                return {
-                    "day": today_canonical,
-                    "day_label": "bugün",
-                    "hour": hour,
-                    "desc": lesson.get("desc", ""),
-                    "delta_seconds": delta,
-                    "is_now": False,
-                }
-
-        # 2. Today has no remaining lessons. Search following days (tomorrow and beyond)
-        try:
-            today_idx = DAYS_CANONICAL.index(today_canonical)
-        except ValueError:
-            today_idx = 0
-
-        for offset in range(1, 8):
-            next_idx = (today_idx + offset) % 7
-            next_day = DAYS_CANONICAL[next_idx]
-            day_lessons = sorted(schedule.get(next_day, []), key=_sort_key)
-            if day_lessons:
-                first_lesson = day_lessons[0]
-                hour = first_lesson.get("hour", "")
-                t = _parse_time(hour)
-                h, m = t if t else (0, 0)
-
-                target_date = current_dt.date() + datetime.timedelta(days=offset)
-                target_dt = datetime.datetime.combine(target_date, datetime.time(h, m))
-                delta = max(0, int((target_dt - current_dt).total_seconds()))
-
-                if offset == 1:
-                    day_label = "yarın"
-                else:
-                    day_label = DAY_TR_NAMES.get(next_day, next_day)
-
-                return {
-                    "day": next_day,
-                    "day_label": day_label,
-                    "hour": hour,
-                    "desc": first_lesson.get("desc", ""),
-                    "delta_seconds": delta,
-                    "is_now": False,
-                }
-
         return None

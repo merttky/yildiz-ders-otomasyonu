@@ -816,51 +816,33 @@ class YTUClient:
             return self._extract_schedule_from_attendance(html)
 
     def _extract_schedule_from_attendance(self, html: str) -> List[Dict]:
-        """
-        Extracts recurring weekly slots from attendance history table.
-        Groups repeating time slots to identify true recurring lectures.
-        """
+        """Keep distinct attendance dates so callers can distinguish one-off lessons."""
         from schedule_store import DAYS_CANONICAL, DAY_TR_NAMES
 
-        soup = BeautifulSoup(html, 'lxml')
-        schedules: List[Dict] = []
-        slot_frequency: Dict[str, int] = {}
-        slot_metadata: Dict[str, Dict] = {}
+        pattern = re.compile(r'\d{1,2}\.\d{1,2}\.\d{4}\s+\d{1,2}:\d{2}(?::\d{2})?')
+        groups = {}
+        for row in BeautifulSoup(html, 'lxml').find_all('tr'):
+            text = row.get_text(" ", strip=True)
+            matches = pattern.findall(text)
+            if not matches and not re.search(r'\d{1,2}\.\d{1,2}\.\d{4}|\d{1,2}:\d{2}', text):
+                continue
+            if len(matches) < 2:
+                self.last_error = "PARSE_ERROR"
+                return []
+            start, end = map(parse_ytu_datetime, matches[:2])
+            if not start or not end or start.date() != end.date() or end <= start:
+                self.last_error = "PARSE_ERROR"
+                return []
+            key = DAYS_CANONICAL[start.weekday()], start.strftime("%H:%M")
+            groups.setdefault(key, {})[start.date().isoformat()] = end.strftime("%H:%M")
 
-        pattern = re.compile(r'(\d{1,2})\.(\d{1,2})\.(\d{4})\s+(\d{1,2}):(\d{2})')
-
-        for row in soup.find_all('tr'):
-            matches = pattern.findall(row.get_text())
-            if len(matches) >= 2:
-                try:
-                    s_d, s_m, s_y, s_h, s_min = map(int, matches[0])
-                    _, _, _, e_h, e_min = map(int, matches[1])
-
-                    date_obj = datetime.datetime(s_y, s_m, s_d)
-                    weekday_idx = date_obj.weekday()
-                    en_day = DAYS_CANONICAL[weekday_idx]
-                    tr_day = DAY_TR_NAMES[en_day]
-
-                    start_time = f"{s_h:02d}:{s_min:02d}"
-                    end_time = f"{e_h:02d}:{e_min:02d}"
-
-                    slot_key = f"{en_day}-{start_time}"
-                    slot_frequency[slot_key] = slot_frequency.get(slot_key, 0) + 1
-                    if slot_key not in slot_metadata:
-                        slot_metadata[slot_key] = {
-                            'day': en_day,
-                            'day_tr': tr_day,
-                            'start_time': start_time,
-                            'end_time': end_time,
-                        }
-                except (ValueError, IndexError):
-                    continue
-
-        # Sort slots by day and start time
-        for key, meta in slot_metadata.items():
-            meta['occurrences'] = slot_frequency.get(key, 1)
-            schedules.append(meta)
-
+        schedules = []
+        for (day, hour), ends in groups.items():
+            dates = sorted(ends)
+            schedules.append({
+                "day": day, "day_tr": DAY_TR_NAMES[day], "start_time": hour,
+                "end_time": ends[dates[-1]], "occurrences": len(dates), "dates": dates,
+            })
         return schedules
 
     def logout(self) -> None:
