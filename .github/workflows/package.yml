@@ -1,0 +1,99 @@
+name: Paketler
+
+# Builds the downloadable apps. A release is published by hand after checking them.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, name: Windows }
+          - { os: macos-15, name: macOS-Apple-Silicon }
+          - { os: macos-15-intel, name: macOS-Intel }
+    env:
+      PACKAGE: YILDIZ-Ders-Otomasyonu-${{ matrix.name }}
+      YILDIZ_DATA_DIR: ${{ github.workspace }}/check-data
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Install
+        run: python -m pip install -r requirements.lock pyinstaller==6.22.3 pillow==13.0.0
+
+      - name: Test
+        run: python -m unittest discover -s tests
+
+      - name: Build
+        run: pyinstaller yildiz.spec --noconfirm
+
+      - name: Check the macOS app
+        if: runner.os == 'macOS'
+        run: |
+          "dist/YILDIZ Ders Otomasyonu.app/Contents/MacOS/YILDIZ-Ders-Otomasyonu" --self-test
+          cat check-data/self-test.txt
+          codesign --verify --deep --strict "dist/YILDIZ Ders Otomasyonu.app"
+          mkdir out
+          ditto -c -k --keepParent "dist/YILDIZ Ders Otomasyonu.app" "out/$PACKAGE.zip"
+
+      - name: Check the Windows app
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $test = Start-Process dist/YILDIZ-Ders-Otomasyonu.exe -ArgumentList '--self-test' -PassThru
+          if (-not $test.WaitForExit(120000)) { $test.Kill(); throw 'Self-test timed out' }
+          Get-Content check-data/self-test.txt
+          if ($test.ExitCode -ne 0) { throw "Self-test failed: $($test.ExitCode)" }
+          New-Item -ItemType Directory out | Out-Null
+          Copy-Item dist/YILDIZ-Ders-Otomasyonu.exe "out/$env:PACKAGE.exe"
+
+      - name: Windows screenshots
+        if: runner.os == 'Windows'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          '{"Monday":[{"desc":"Matematik 1","hour":"09:00","end_time":"10:45"},{"desc":"Fizik 1 Laboratuvarı","hour":"13:00","end_time":"14:45"}],"Thursday":[{"desc":"Veri Yapıları ve Algoritmalar","hour":"15:00","end_time":"16:45"}]}' | Set-Content -Encoding utf8NoBOM check-data/schedule.json
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          function Capture($name) {
+            $area = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $image = New-Object System.Drawing.Bitmap $area.Width, $area.Height
+            [System.Drawing.Graphics]::FromImage($image).CopyFromScreen($area.Location, [System.Drawing.Point]::Empty, $area.Size)
+            $image.Save("$pwd/screens/$name.png")
+          }
+          New-Item -ItemType Directory screens | Out-Null
+          Start-Process dist/YILDIZ-Ders-Otomasyonu.exe
+          Start-Sleep 20
+          Capture main
+          (New-Object -ComObject WScript.Shell).AppActivate('YILDIZ Ders Otomasyonu') | Out-Null
+          [System.Windows.Forms.SendKeys]::SendWait('{TAB} ')
+          Start-Sleep 3
+          Capture dialog
+          Start-Process dist/YILDIZ-Ders-Otomasyonu.exe
+          Start-Sleep 10
+          Capture second-instance
+          Get-Process YILDIZ* | Stop-Process -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.PACKAGE }}
+          path: out/*
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
+        with:
+          name: screenshots
+          path: screens/*
+          if-no-files-found: ignore

@@ -1,8 +1,14 @@
-# YILDIZ Ders Otomasyonu v2.4.0
+# YILDIZ Ders Otomasyonu v2.5.0-beta.1
 
 Yıldız Teknik Üniversitesi LMS üzerindeki ders bağlantılarını takip eden ve Zoom’u başlatan masaüstü uygulaması.
 
 Uygulama ders saatinde Zoom’a açma isteği gönderir. Toplantıya kabul edildiğinizi veya yoklamanın işlendiğini doğrulayamaz.
+
+> **Beta:** Bu sürümün giriş ve Zoom akışı otomatik testlerden geçti, ancak henüz gerçek bir derste denenmedi. İlk derslerinizde bilgisayarın başında olun.
+>
+> **Resmî değildir:** Öğrenci projesidir, Yıldız Teknik Üniversitesi ile bağı yoktur. Otomatik erişimin üniversite kurallarına uygunluğu doğrulanmadı. Kuralları kontrol etmek ve derse gerçekten katılmak sizin sorumluluğunuzdadır.
+>
+> **Gizlilik:** Giriş bilgileriniz bilgisayarınızdan yalnızca üniversitenin LMS sitesine gönderilir. Uygulamanın kendi sunucusu yoktur.
 
 ## Programı yönetme
 
@@ -22,24 +28,40 @@ Mevcut haftalık programınızı kullanmaya devam edebilirsiniz. LMS’de tek bi
 ## Hesap ve bağlantı sorunları
 
 - **Hesap** penceresindeki **Kaydet** düğmesi, bilgileri otomasyonun kullanımına alır. LMS girişi ilk istekte doğrulanır. Kasa kaydı başarısızsa uyarı gösterilir. Parolayı yeniden başlatınca tekrar girmeniz gerekebilir.
-- Önceki sürümün yerel parola ve webhook kayıtları okunabilir. Bunları kasaya taşımak için giriş bilgilerini ve webhook ayarını ayrı ayrı yeniden kaydedin. Eski arşivler, yedekler ve loglar otomatik silinmez. Proje klasörünüzü kişisel dosyalarla birlikte paylaşmayın. Oturum çerezleri yerel önbellekte tutulur.
+- Önceki sürümün yerel parola ve webhook kayıtları okunabilir. Bunları kasaya taşımak için giriş bilgilerini ve webhook ayarını ayrı ayrı yeniden kaydedin. Eski arşivler, yedekler ve loglar otomatik silinmez. Proje klasörünüzü kişisel dosyalarla birlikte paylaşmayın. Oturum çerezleri veri klasöründe tutulur.
 - Ağ ve sunucu hataları sonrasında otomasyon takip süresi içinde yeniden dener. Kesin giriş reddinde veya üç belirsiz giriş yanıtından sonra bilgiler kontrol edilip yeniden kaydedilene kadar giriş denemeleri durur.
 - Boş program sonucu için saat eklenmez. Tanımlanamayan oturumlar ve doğrulanamayan Zoom adresleri otomatik açılmaz. Program numarası olmayan eski kayıtlarda ders adı benzersiz ve tam eşleşmelidir. Kısaltılmış adları olan dersleri listeden yeniden ekleyin.
 - Zoom yanıt vermezse aynı ders tekrar otomatik açılmaz. Tarayıcı açıldığında onay gerekebilir. **Derse Gir** ile açma isteğini onaylayarak tekrarlayabilirsiniz. Kesin başlatma hatalarında otomasyon aynı oturumda en fazla üç kez dener.
 
-## ⚡ Kurulum ve Çalıştırma
+## ⚡ Kurulum
 
-### Gereksinimler
-1. **Python 3.8+** ([python.org](https://www.python.org/downloads/))
-   - *Windows kullanıcıları:* Kurulumun ilk ekranındaki **"Add python.exe to PATH"** kutucuğunu mutlaka işaretleyin.
-2. **Zoom Desktop** ([zoom.us/download](https://zoom.us/download))
+Zoom Desktop kurulu olmalı ([zoom.us/download](https://zoom.us/download)). Python gerekmez.
 
-### Başlatma
+[Releases sayfasından](https://github.com/merttky/yildiz-ders-otomasyonu/releases) bilgisayarınıza uygun dosyayı indirin. Beta sürümler **Pre-release** etiketi taşır.
 
-- **Windows:** `run_windows.bat` dosyasına çift tıklayın.
-- **macOS:** `run_macos.command` dosyasına çift tıklayın.
+| Bilgisayar | Dosya |
+|---|---|
+| Windows 10 ve 11 | `YILDIZ-Ders-Otomasyonu-Windows.exe` |
+| Mac, Apple Silicon (M1 ve sonrası) | `YILDIZ-Ders-Otomasyonu-macOS-Apple-Silicon.zip` |
+| Mac, Intel | `YILDIZ-Ders-Otomasyonu-macOS-Intel.zip` |
 
-*(Gerekli tüm sanal ortam ve paket kurulumları ilk çalıştırmada otomatik olarak yapılır.)*
+Uygulama ücretli bir geliştirici sertifikasıyla imzalanmadığı için ilk açılışta uyarı çıkar. Yalnızca bu sayfadan indirdiğiniz dosya için devam edin.
+
+- **Windows:** Dosyayı açın. "Windows bilgisayarınızı korudu" ekranında **Ek bilgi › Yine de çalıştır** seçin.
+- **macOS:** Zip'i açıp uygulamayı **Uygulamalar** klasörüne taşıyın ve bir kez açmayı deneyin. Ardından **Sistem Ayarları › Gizlilik ve Güvenlik** sayfasının altındaki **Yine de Aç** düğmesine basın. Parola kasası erişimi sorulursa kendi hesabınızın kaydı için **Her Zaman İzin Ver** seçebilirsiniz.
+
+### Güncelleme ve kaldırma
+
+Yeni dosyayı eskisinin yerine koyun. Program ve ayarlarınız uygulamadan ayrı bir klasörde durur, güncellemede silinmez.
+
+- **Windows:** `%LOCALAPPDATA%\YILDIZ Ders Otomasyonu`
+- **macOS:** `~/Library/Application Support/YILDIZ Ders Otomasyonu`
+
+Tamamen kaldırmak için uygulamayı, bu klasörü ve sistem parola kasasındaki `YILDIZ_Ders_Otomasyonu` ile başlayan kayıtları silin.
+
+### Kaynak koddan çalıştırma
+
+Python 3.8+ gerekir. Windows'ta `run_windows.bat`, macOS'ta `run_macos.command` dosyasını açın. Gerekli paketler ilk çalıştırmada kurulur. Eski sürümü aynı klasörde kullandıysanız kayıtlarınız ilk açılışta yeni veri klasörüne kopyalanır.
 
 ---
 

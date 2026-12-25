@@ -1,7 +1,7 @@
 @echo off
 REM ============================================================
 REM  YILDIZ Ders Otomasyonu - Windows Baslatici
-REM  v2.4.0 (self-healing: venv yolu bagimliligi yok)
+REM  v2.5.0-beta.1 (self-healing: venv yolu bagimliligi yok)
 REM ============================================================
 REM
 REM Not: bu betik sanal ortami (venv) "call activate" ile AKTIF ETMEZ.
@@ -45,7 +45,7 @@ goto usage
 
 :after_args
 echo ========================================
-echo  YILDIZ Ders Otomasyonu v2.4.0
+echo  YILDIZ Ders Otomasyonu v2.5.0-beta.1
 echo ========================================
 echo.
 

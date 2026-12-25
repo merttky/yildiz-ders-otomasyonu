@@ -4,10 +4,13 @@ Colors are (light, dark) pairs; CustomTkinter follows the system appearance.
 """
 from __future__ import annotations
 
+import sys
 import tkinter as tk
 from tkinter import font as tkfont
 
 import customtkinter as ctk
+
+from config import BASE_DIR
 
 BACKGROUND = ("#EEF2F6", "#11171D")
 SURFACE = ("#FFFFFF", "#1A222B")
@@ -61,6 +64,15 @@ def setup(root: tk.Misc) -> None:
         theme[widget].update(values)
 
 
+def set_icon(window) -> None:
+    """macOS takes the icon from the bundle; Windows needs it on every window."""
+    if sys.platform == "win32":
+        try:
+            window.iconbitmap(str(BASE_DIR / "assets" / "icon.ico"))
+        except tk.TclError:
+            pass
+
+
 def font(size: int = 13, weight: str = "normal") -> ctk.CTkFont:
     return ctk.CTkFont(size=size, weight=weight)
 
@@ -107,6 +119,7 @@ def dialog(parent, title: str, *, width: int = 0, height: int = 0) -> ctk.CTkTop
     """Create a modal window over the parent. A fixed size makes it resizable."""
     window = ctk.CTkToplevel(parent)
     window.title(title)
+    set_icon(window)
     window.transient(parent)
     if width:
         window.geometry(f"{width}x{height}")

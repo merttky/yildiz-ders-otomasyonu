@@ -13,17 +13,34 @@ from typing import Optional
 
 # ── App Info ─────────────────────────────────────────────────────────────────
 APP_NAME = "YILDIZ Ders Otomasyonu"
-APP_VERSION = "v2.4.0"
+APP_VERSION = "v2.5.0-beta.1"
 
 # ── Paths ────────────────────────────────────────────────────────────────────
 BASE_DIR = Path(__file__).parent.absolute()
-SCHEDULE_FILE = BASE_DIR / "schedule.json"
-CREDENTIALS_FILE = BASE_DIR / "credentials.json"
-LEGACY_USER_FILE = BASE_DIR / "user_info"
-HISTORY_FILE = BASE_DIR / "join_history.json"
-SESSION_FILE = BASE_DIR / ".ytu_session.json"
-LEGACY_SESSION_FILE = BASE_DIR / ".ytu_session"
-LOG_FILE = BASE_DIR / "automation.log"
+
+
+def _data_dir() -> Path:
+    """Personal files live outside the app, so updating or replacing it never loses them."""
+    override = os.environ.get("YILDIZ_DATA_DIR")
+    if override:
+        return Path(override).absolute()
+    if sys.platform == "win32":
+        root = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+    elif sys.platform == "darwin":
+        root = Path.home() / "Library" / "Application Support"
+    else:
+        root = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
+    return root / "YILDIZ Ders Otomasyonu"
+
+
+DATA_DIR = _data_dir()
+SCHEDULE_FILE = DATA_DIR / "schedule.json"
+CREDENTIALS_FILE = DATA_DIR / "credentials.json"
+LEGACY_USER_FILE = DATA_DIR / "user_info"
+HISTORY_FILE = DATA_DIR / "join_history.json"
+SESSION_FILE = DATA_DIR / ".ytu_session.json"
+LEGACY_SESSION_FILE = DATA_DIR / ".ytu_session"
+LOG_FILE = DATA_DIR / "automation.log"
 
 # ── YTU Online Settings ──────────────────────────────────────────────────────
 YTU_BASE_URL = "https://online.yildiz.edu.tr"
@@ -102,11 +119,12 @@ def setup_logging(
     file_handler.setLevel(numeric_level)
     root_logger.addHandler(file_handler)
 
-    # Console stream handler
-    console_handler = logging.StreamHandler(sys.stdout)
-    console_handler.setFormatter(formatter)
-    console_handler.setLevel(numeric_level)
-    root_logger.addHandler(console_handler)
+    # Packaged windowed builds have no console.
+    if sys.stdout is not None:
+        console_handler = logging.StreamHandler(sys.stdout)
+        console_handler.setFormatter(formatter)
+        console_handler.setLevel(numeric_level)
+        root_logger.addHandler(console_handler)
 
     return logging.getLogger("ytu_automation")
 

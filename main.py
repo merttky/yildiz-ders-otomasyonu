@@ -1,21 +1,25 @@
 """
 YILDIZ Ders Otomasyonu - Main GUI & Application
-v2.4 - Selenium-free, Lightweight & Thread-Safe
+v2.5 - Selenium-free, Lightweight & Thread-Safe
 """
 from __future__ import annotations
 
 import datetime
 import logging
 import queue
+import sys
 import threading
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import tkinter as tk
 from tkinter import messagebox
 
 import customtkinter as ctk
+import requests
 
 import ui_theme as ui
+from app_data import acquire_single_instance, prepare
 from automation_service import (
     ERROR_MESSAGES, apply_schedule_preview, launch_lesson, preview_schedules,
 )
@@ -23,6 +27,8 @@ from readiness import check_readiness, run_rehearsal
 from config import (
     APP_NAME,
     APP_VERSION,
+    BASE_DIR,
+    DATA_DIR,
     MANUAL_JOIN_AFTER,
     MANUAL_JOIN_BEFORE,
     setup_logging,
@@ -119,6 +125,7 @@ class AutomationApp:
 
         # Build UI layout
         ui.setup(root)
+        ui.set_icon(root)
         self._build_ui()
 
         # Initialize credentials and data
@@ -827,13 +834,53 @@ class AutomationApp:
         self.root.destroy()
 
 
-def main() -> None:
-    setup_logging()
+def self_test(root: ctk.CTk) -> int:
+    """Check that a packaged build is complete, without accounts or network. Used by the release build."""
+    try:
+        import keyring
+        from bs4 import BeautifulSoup
+
+        root.update()
+        ready, message = run_rehearsal()
+        checks = {
+            "rehearsal": ready,
+            "keyring": type(keyring.get_keyring()).__module__ != "keyring.backends.fail",
+            "parser": BeautifulSoup("<p>ok</p>", "lxml").p.text == "ok",
+            "certificates": Path(requests.certs.where()).is_file(),
+            "icon": (BASE_DIR / "assets" / "icon.ico").is_file(),
+        }
+        failed = [name for name, passed in checks.items() if not passed]
+        report = "OK" if not failed else "FAILED: " + ", ".join(failed)
+    except Exception as error:
+        failed = [str(error)]
+        report = f"FAILED: {type(error).__name__}: {error}"
+    (DATA_DIR / "self-test.txt").write_text(report, encoding="utf-8")
+    return 1 if failed else 0
+
+
+def main() -> int:
     ctk.set_appearance_mode("system")
     root = ctk.CTk()
+    try:
+        prepare(DATA_DIR, BASE_DIR)
+        lock = acquire_single_instance(DATA_DIR)
+    except OSError as error:
+        root.withdraw()
+        messagebox.showerror(APP_NAME, f"Veri klasörü kullanılamıyor.\n{DATA_DIR}\n\n{error.strerror}")
+        return 1
+    if lock is None:
+        root.withdraw()
+        messagebox.showinfo(APP_NAME, "Uygulama zaten açık.")
+        return 0
+    setup_logging()
     app = AutomationApp(root)
+    if "--self-test" in sys.argv:
+        code = self_test(root)
+        app.on_close()
+        return code
     root.mainloop()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

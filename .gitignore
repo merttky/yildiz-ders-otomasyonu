@@ -16,6 +16,7 @@ venv/
 dist/
 build/
 *.spec
+!yildiz.spec
 schedule.json
 
 # Test dosyaları
