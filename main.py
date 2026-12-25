@@ -1,6 +1,6 @@
 """
 YILDIZ Ders Otomasyonu - Main GUI & Application
-v2.2 - Selenium-free, Lightweight & Thread-Safe
+v2.3 - Selenium-free, Lightweight & Thread-Safe
 """
 from __future__ import annotations
 
@@ -15,24 +15,26 @@ from tkinter import messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 
 from automation_service import (
-    ERROR_MESSAGES, apply_schedule_preview, launch_lesson, preview_schedules, schedules_for_sync,
+    ERROR_MESSAGES, apply_schedule_preview, launch_lesson, preview_schedules,
 )
 from readiness import check_readiness, run_rehearsal
 from config import (
     APP_NAME,
     APP_VERSION,
     MANUAL_JOIN_AFTER,
-    SCHEDULER_JOIN_AFTER,
     MANUAL_JOIN_BEFORE,
     setup_logging,
 )
 from credentials import (
     load_credentials,
+    load_telegram,
     save_credentials,
+    save_telegram,
     save_webhook_url,
 )
 from discord_notifier import (
     COLOR_WARNING,
+    Channels,
     send_notification,
     notify_auth_failed,
     notify_lesson_failed,
@@ -46,12 +48,11 @@ from schedule_store import (
     DAYS_CANONICAL,
     delete_lesson as store_delete_lesson,
     DAY_TR_NAMES,
-    add_makeup,
     lessons_for_date,
-    toggle_skip,
     load_schedule,
 )
 from scheduler import JoinResult, LessonScheduler
+from telegram_notifier import find_chat, send_message, valid_token
 from ytu_client import YTUSessionManager
 
 logger = logging.getLogger(__name__)
@@ -67,15 +68,6 @@ def format_delta_time(delta_sec: int) -> str:
     hours = total_minutes // 60
     mins = total_minutes % 60
     return f"{hours} sa {mins:02d} dk"
-
-
-def next_occurrence(day: str, lesson: dict, now: datetime.datetime) -> datetime.date:
-    """Include today's slot until it finishes, even when it has been skipped."""
-    date = now.date() + datetime.timedelta(days=(DAYS_CANONICAL.index(day) - now.weekday()) % 7)
-    start = datetime.datetime.combine(date, datetime.time.fromisoformat(lesson["hour"]))
-    end = (datetime.datetime.combine(date, datetime.time.fromisoformat(lesson["end_time"]))
-           if lesson.get("end_time") else start + datetime.timedelta(seconds=SCHEDULER_JOIN_AFTER))
-    return date if end > now else date + datetime.timedelta(days=7)
 
 
 def manual_candidates(schedule: Dict, now: datetime.datetime) -> List[Tuple[datetime.datetime, Dict]]:
@@ -100,6 +92,9 @@ class AutomationApp:
     Main application controller and Tkinter interface.
     All background tasks dispatch UI updates through root.after.
     """
+
+    webhook_url = ""
+    telegram: Tuple[str, str] = ("", "")
 
     def __init__(self, root: tk.Tk):
         self.root = root
@@ -192,7 +187,6 @@ class AutomationApp:
         actions.pack(fill="x", pady=(0, 6))
         ttk.Label(actions, text="Ders programı", font="TkHeadingFont").pack(side="left")
         for label, command in (("Şimdi Derse Gir", self.handle_manual_join),
-                               ("Programı Karşılaştır", self.compare_schedule),
                                ("Derslerimi Getir (API)", self.open_course_selector)):
             ttk.Button(actions, text=label, command=command).pack(side="right", padx=(5, 0))
 
@@ -213,12 +207,9 @@ class AutomationApp:
 
         edit = ttk.Frame(body)
         edit.pack(fill="x", pady=(6, 10))
-        self.skip_button = ttk.Button(edit, text="Sıradaki dersi atla", command=self.skip_selected)
-        self.makeup_button = ttk.Button(edit, text="Telafi ekle", command=self.makeup_dialog)
         self.delete_button = ttk.Button(edit, text="Seçili Dersi Sil", command=self.delete_selected_lesson)
-        for button in (self.skip_button, self.makeup_button, self.delete_button):
-            button.pack(side="left", padx=(0, 6))
-            button.state(["disabled"])
+        self.delete_button.pack(side="left")
+        self.delete_button.state(["disabled"])
 
         ttk.Separator(body).pack(fill="x", pady=(0, 8))
         options = ttk.Frame(body)
@@ -226,7 +217,7 @@ class AutomationApp:
         self.awake_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(options, text="Ders sırasında uykuya geçmeyi önle", variable=self.awake_var,
                         command=self._toggle_awake).pack(side="left")
-        ttk.Button(options, text="Ayarlar (Webhook)", command=self.open_settings_window).pack(side="right")
+        ttk.Button(options, text="Bildirim Ayarları", command=self.open_settings_window).pack(side="right")
         self.rehearse_button = ttk.Button(options, text="Çevrimdışı Prova", command=self.rehearse)
         self.rehearse_button.pack(side="right", padx=6)
 
@@ -252,6 +243,7 @@ class AutomationApp:
 
     def _load_saved_credentials(self) -> None:
         username, password, self.webhook_url = load_credentials()
+        self.telegram = load_telegram()
         if username:
             self.username_entry.delete(0, tk.END)
             self.username_entry.insert(0, username)
@@ -320,84 +312,136 @@ class AutomationApp:
             return None
         return session
 
+    @property
+    def _channels(self) -> Channels:
+        return Channels(self.webhook_url, *self.telegram)
+
     # ── Settings Window ──────────────────────────────────────────────────────
 
     def open_settings_window(self) -> None:
-        current_url = self.webhook_url
+        window = tk.Toplevel(self.root)
+        window.title("Bildirim Ayarları")
+        window.resizable(False, False)
+        window.transient(self.root)
+        window.grab_set()
+        body = ttk.Frame(window, padding=16)
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, text="Birini veya ikisini birden kullanabilirsiniz. Bir kanalı kapatmak için "
+                  "alanlarını boşaltıp kaydedin.", wraplength=500).pack(anchor="w", pady=(0, 10))
 
-        settings_window = tk.Toplevel(self.root)
-        settings_window.title("Ayarlar - Discord Webhook")
-        settings_window.geometry("500x200")
-        settings_window.transient(self.root)
-        settings_window.grab_set()
+        def section(title, help_text, labels, values):
+            frame = ttk.LabelFrame(body, text=title, padding=12)
+            frame.pack(fill="x", pady=(0, 12))
+            frame.columnconfigure(1, weight=1)
+            ttk.Label(frame, text=help_text, wraplength=470, justify="left").grid(
+                row=0, columnspan=2, sticky="w", pady=(0, 8))
+            entries = []
+            for row, (label, value, hidden) in enumerate(zip(labels, values, (True, False)), 1):
+                ttk.Label(frame, text=label).grid(row=row, column=0, sticky="w", padx=(0, 10))
+                entry = ttk.Entry(frame, width=44, show="*" if hidden else "")
+                entry.insert(0, value)
+                entry.grid(row=row, column=1, sticky="ew", pady=3)
+                entries.append(entry)
+            buttons = ttk.Frame(frame)
+            buttons.grid(row=len(labels) + 1, column=1, sticky="e", pady=(6, 0))
+            return entries, buttons
 
-        tk.Label(
-            settings_window,
-            text="Discord Webhook Ayarları",
-            font=("Arial", 12, "bold")
-        ).pack(pady=10)
+        (url_entry,), discord_buttons = section(
+            "Discord", "Kanal ayarları › Entegrasyonlar bölümünden aldığınız webhook adresini yapıştırın.",
+            ("Webhook URL",), (self.webhook_url,))
+        (token_entry, chat_entry), telegram_buttons = section(
+            "Telegram", "1. Telegram'da @BotFather'a /newbot yazın ve verdiği token'ı yapıştırın.\n"
+            "2. Oluşturduğunuz botu açıp Başlat'a basın.\n"
+            "3. Sohbeti Bul düğmesine basın, ardından test edip kaydedin.",
+            ("Bot token", "Sohbet ID"), self.telegram)
 
-        tk.Label(
-            settings_window,
-            text="Ders katılım bildirimlerini Discord'a göndermek için webhook URL'i girin.",
-            wraplength=450
-        ).pack(pady=5)
+        def run(button, work, done):
+            """Do network work off the Tk thread; ignore the answer if the window was closed."""
+            def finish(result):
+                if window.winfo_exists():
+                    button.state(["!disabled"])
+                    done(result)
 
-        url_frame = tk.Frame(settings_window)
-        url_frame.pack(fill="x", padx=20, pady=10)
+            button.state(["disabled"])
+            threading.Thread(target=lambda: self.ui_call(finish, work()), daemon=True).start()
 
-        tk.Label(url_frame, text="Webhook URL:").pack(side="left")
-        url_entry = tk.Entry(url_frame, width=50, show="*")
-        url_entry.pack(side="left", padx=10, fill="x", expand=True)
-        url_entry.insert(0, current_url)
-
-        btn_frame = tk.Frame(settings_window)
-        btn_frame.pack(pady=15)
-
-        def on_test():
+        def test_discord():
             url = url_entry.get().strip()
             if not url:
-                messagebox.showwarning("Uyarı", "Webhook URL'i giriniz!")
+                messagebox.showwarning("Discord", "Webhook URL'i girin.", parent=window)
                 return
+            run(discord_test, lambda: test_webhook(url), lambda ok: show_test(
+                "Discord", "" if ok else "Webhook testi başarısız. Adresi kontrol edin."))
 
-            def done(ok):
-                if settings_window.winfo_exists():
-                    test_button.config(state="normal")
-                    if ok:
-                        messagebox.showinfo("Başarılı", "Test bildirimi gönderildi!")
-                    else:
-                        messagebox.showerror("Hata", "Webhook testi başarısız. Adresi kontrol edin.")
+        def show_test(channel, error):
+            if error:
+                messagebox.showerror(channel, error, parent=window)
+            else:
+                messagebox.showinfo(channel, "Test bildirimi gönderildi.", parent=window)
 
-            test_button.config(state="disabled")
-            threading.Thread(target=lambda: self.ui_call(done, test_webhook(url)), daemon=True).start()
+        def test_telegram():
+            token, chat_id = token_entry.get().strip(), chat_entry.get().strip()
+            if not token or not chat_id:
+                messagebox.showwarning("Telegram", "Bot token ve Sohbet ID gerekli.", parent=window)
+                return
+            run(telegram_test, lambda: send_message(token, chat_id, "✅ YILDIZ Ders Otomasyonu bağlandı."),
+                lambda error: show_test("Telegram", error))
 
-        def on_save():
+        def find():
+            token = token_entry.get().strip()
+
+            def done(result):
+                chat_id, name, error = result
+                if error:
+                    messagebox.showwarning("Telegram", error, parent=window)
+                elif token_entry.get().strip() == token and messagebox.askyesno(
+                        "Telegram", f"Bildirimler {name} hesabına gönderilsin mi?", parent=window):
+                    chat_entry.delete(0, tk.END)
+                    chat_entry.insert(0, chat_id)
+
+            run(find_button, lambda: find_chat(token), done)
+
+        def save():
             url = url_entry.get().strip()
-            if not save_webhook_url(url):
-                messagebox.showerror("Kayıt başarısız", "Webhook ayarı kaydedilemedi. Sistem kasasını kontrol edin.")
+            telegram = token_entry.get().strip(), chat_entry.get().strip()
+            if any(telegram) and not (valid_token(telegram[0]) and telegram[1]):
+                messagebox.showwarning("Telegram", "Geçerli bir bot token ve Sohbet ID girin ya da "
+                                       "iki alanı da boş bırakın.", parent=window)
                 return
-            self.webhook_url = url
-            messagebox.showinfo("Bilgi", "Webhook kaydedildi." if url else "Bildirimler kapatıldı.")
-            settings_window.destroy()
+            failed = []
+            if url != self.webhook_url:
+                if save_webhook_url(url):
+                    self.webhook_url = url
+                else:
+                    failed.append("Discord")
+            if telegram != self.telegram:
+                if save_telegram(*telegram):
+                    self.telegram = telegram
+                else:
+                    failed.append("Telegram")
+            if failed:
+                messagebox.showerror("Kayıt başarısız", f"{' ve '.join(failed)} ayarı kaydedilemedi. "
+                                     "Sistem parola kasasını kontrol edin.", parent=window)
+                return
+            window.destroy()
 
-        def on_clear():
-            url_entry.delete(0, tk.END)
-            on_save()
-
-        test_button = ttk.Button(btn_frame, text="Test Et", command=on_test, width=12)
-        test_button.pack(side="left", padx=5)
-        ttk.Button(btn_frame, text="Kaydet", command=on_save, width=12).pack(side="left", padx=5)
-        ttk.Button(btn_frame, text="Temizle", command=on_clear, width=12).pack(side="left", padx=5)
+        discord_test = ttk.Button(discord_buttons, text="Test Et", command=test_discord)
+        discord_test.pack(side="left")
+        find_button = ttk.Button(telegram_buttons, text="Sohbeti Bul", command=find)
+        find_button.pack(side="left", padx=(0, 6))
+        telegram_test = ttk.Button(telegram_buttons, text="Test Et", command=test_telegram)
+        telegram_test.pack(side="left")
+        ttk.Button(body, text="Kaydet", command=save).pack(side="right")
+        ttk.Button(body, text="İptal", command=window.destroy).pack(side="right", padx=6)
 
     # ── Lesson Management ────────────────────────────────────────────────────
 
-    def refresh_lesson_list(self, reselect=None) -> None:
+    def refresh_lesson_list(self) -> None:
         self.lessons.delete(*self.lessons.get_children())
         self.lesson_mapping.clear()
         schedule = load_schedule()
         now = datetime.datetime.now()
         self._list_date = now.date()
-        self._skipped_rows = []
         for day in DAYS_CANONICAL:
             for index, item in enumerate(schedule.get(day, [])):
                 when = DAY_TR_NAMES[day]
@@ -406,17 +450,9 @@ class AutomationApp:
                     date = datetime.date.fromisoformat(item["date"])
                     when = date.strftime("%d.%m.%Y")
                     repeat = "Tek sefer" if date >= now.date() else "Geçti"
-                else:
-                    date = next_occurrence(day, item, now)
-                    if date.isoformat() in item.get("skip_dates", []):
-                        repeat = f"{date:%d.%m.%Y} atlandı"
-                        self._skipped_rows.append((day, item, date))
                 hour = item["hour"] + ("–" + item["end_time"] if item.get("end_time") else "")
                 row = self.lessons.insert("", "end", values=(item["desc"], when, hour, repeat))
                 self.lesson_mapping[row] = day, index, item
-                if reselect == (day, index):
-                    self.lessons.selection_set(row)
-                    self.lessons.see(row)
         self._selection_changed()
         self._update_status()
 
@@ -425,94 +461,14 @@ class AutomationApp:
         return self.lesson_mapping.get(selected[0]) if selected else None
 
     def _selection_changed(self, event=None):
-        selected = self._selection()
-        for button in (self.makeup_button, self.delete_button):
-            button.state(["!disabled" if selected else "disabled"])
-        enabled = selected and not selected[2].get("date")
-        self.skip_button.state(["!disabled" if enabled else "disabled"])
-        label = "Sıradaki dersi atla"
-        self._skip_target = None
-        if enabled:
-            day, _, lesson = selected
-            date = next_occurrence(day, lesson, datetime.datetime.now())
-            self._skip_target = (selected, date)
-            action = "Geri al" if date.isoformat() in lesson.get("skip_dates", []) else "Atla"
-            label = f"{action} · {date:%d.%m.%Y}"
-        self.skip_button.configure(text=label)
-
-    def skip_selected(self):
-        selected = self._selection()
-        if not selected:
-            return
-        day, index, lesson = selected
-        date = next_occurrence(day, lesson, datetime.datetime.now())
-        if self._skip_target != (selected, date):
-            self.refresh_lesson_list()
-            self.show_warning("Ders değişti", "Atlanacak tarih değişti. Dersi yeniden seçin.")
-            return
-        try:
-            toggle_skip(day, index, date, lesson)
-        except (OSError, ValueError):
-            self.show_error("Değişiklik kaydedilemedi", "Ders programını kontrol edin.")
-            self.refresh_lesson_list()
-        else:
-            self.refresh_lesson_list(reselect=(day, index))
-
-    def makeup_dialog(self):
-        selected = self._selection()
-        if not selected:
-            return
-        lesson = selected[2]
-        dialog = tk.Toplevel(self.root)
-        dialog.title("Tek seferlik telafi")
-        dialog.transient(self.root)
-        dialog.grab_set()
-        frame = ttk.Frame(dialog, padding=16)
-        frame.pack(fill="both", expand=True)
-        ttk.Label(frame, text=lesson["desc"], wraplength=320, font="TkHeadingFont").grid(
-            row=0, columnspan=2, sticky="w", pady=(0, 10))
-        fields = []
-        defaults = (("Tarih (GG.AA.YYYY)", datetime.date.today().strftime("%d.%m.%Y")),
-                    ("Başlangıç (SS:DD)", lesson["hour"]), ("Bitiş (SS:DD)", lesson.get("end_time", "")))
-        for row, (label, value) in enumerate(defaults, 1):
-            ttk.Label(frame, text=label).grid(row=row, column=0, sticky="w", padx=(0, 18))
-            entry = ttk.Entry(frame, width=15)
-            entry.insert(0, value)
-            entry.grid(row=row, column=1, sticky="ew", pady=4)
-            fields.append(entry)
-
-        def save():
-            try:
-                date = datetime.datetime.strptime(fields[0].get().strip(), "%d.%m.%Y").date()
-            except ValueError:
-                messagebox.showwarning("Tarih", "Örnek tarih biçimi 25.12.2026", parent=dialog)
-                return
-            end = fields[2].get().strip()
-            now = datetime.datetime.now()
-            if date < now.date() or (date == now.date() and end <= now.strftime("%H:%M")):
-                messagebox.showwarning("Telafi", "Gelecekte bitecek bir ders girin.", parent=dialog)
-                return
-            try:
-                add_makeup(lesson, date, fields[1].get().strip(), end)
-            except (OSError, ValueError) as error:
-                messagebox.showerror("Telafi eklenemedi", str(error), parent=dialog)
-                return
-            dialog.destroy()
-            self.refresh_lesson_list()
-
-        ttk.Button(frame, text="İptal", command=dialog.destroy).grid(row=4, column=0, pady=(10, 0))
-        ttk.Button(frame, text="Telafiyi ekle", command=save).grid(row=4, column=1, pady=(10, 0))
+        self.delete_button.state(["!disabled" if self._selection() else "disabled"])
 
     def _update_status(self) -> None:
         """Periodic status indicator update running on Tk main thread."""
         now = datetime.datetime.now()
-        if self._list_date != now.date() or any(
-            next_occurrence(day, item, now) != date for day, item, date in self._skipped_rows
-        ):
+        if self._list_date != now.date():
             self.refresh_lesson_list()
             return
-        if self._skip_target:
-            self._selection_changed()
         if self._status_after_id:
             try:
                 self.root.after_cancel(self._status_after_id)
@@ -673,23 +629,12 @@ class AutomationApp:
         ttk.Button(btn_frame, text="Seçilenleri Ekle", command=on_add_selected, width=15).pack(side="left", padx=5)
         ttk.Button(btn_frame, text="İptal", command=selector_window.destroy, width=15).pack(side="left", padx=5)
 
-    def compare_schedule(self):
-        try:
-            courses = schedules_for_sync()
-        except (ValueError, OSError):
-            self.show_error("Program okunamadı", "Kayıtlı programı kontrol edin.")
-            return
-        if not courses:
-            self.show_info("Programı karşılaştır", "Önce Derslerimi Getir ile LMS'den bir ders ekleyin.")
-            return
-        self._fetch_and_add_schedules_async(courses)
-
     def _fetch_and_add_schedules_async(self, selected_courses: List[Dict]) -> None:
         session = self._saved_session()
         if not session:
             return
         dialog = tk.Toplevel(self.root)
-        dialog.title("Programı karşılaştır")
+        dialog.title("Ders saatlerini onayla")
         dialog.transient(self.root)
         dialog.grab_set()
         body = ttk.Frame(dialog, padding=16)
@@ -708,10 +653,10 @@ class AutomationApp:
                 return
             if preview is None:
                 dialog.destroy()
-                self.show_error("Karşılaştırma başarısız", "LMS ve yerel programı kontrol edin. Kayıtlar değişmedi.")
+                self.show_error("Ders saatleri alınamadı", "LMS ve yerel programı kontrol edin. Kayıtlar değişmedi.")
                 return
             status.config(text="Yalnızca onayladığınızda program güncellenecek." if preview.changed
-                          else "Karşılaştırma tamamlandı.")
+                          else "Kontrol tamamlandı.")
             summary.config(state="normal")
             summary.insert("1.0", preview.summary)
             summary.config(state="disabled")
@@ -725,7 +670,7 @@ class AutomationApp:
             try:
                 self.ui_call(finish, preview_schedules(session, selected_courses))
             except Exception:
-                logger.exception("Could not compare schedules")
+                logger.exception("Could not preview schedules")
                 self.ui_call(finish, None)
 
         threading.Thread(target=worker, daemon=True).start()
@@ -734,7 +679,7 @@ class AutomationApp:
         try:
             result = apply_schedule_preview(preview)
         except (OSError, ValueError):
-            self.show_error("Güncelleme başarısız", "Program değişmiş veya yazılamıyor. Karşılaştırmayı tekrarlayın.")
+            self.show_error("Güncelleme başarısız", "Program değişmiş veya yazılamıyor. Derslerinizi yeniden getirin.")
         else:
             self.show_info("Ders programı", result)
         self.refresh_lesson_list()
@@ -748,14 +693,14 @@ class AutomationApp:
             return
         self.ui_call(self._display_result, lesson["desc"], "Ön kontrol · " + message)
         if not ready:
-            send_notification(self.webhook_url, "Ders öncesi kontrol", message, COLOR_WARNING,
+            send_notification(self._channels, "Ders öncesi kontrol", message, COLOR_WARNING,
                               lesson["desc"], lesson["hour"])
 
     def _conflict(self, lesson, priority):
         message = (f"{priority['desc']} öncelikli. Dersinizin süresi içinde öncelik kalkarsa tekrar denenecek. "
                    "Elle açmak için listeden dersi seçin.")
         self.ui_call(self._display_result, lesson["desc"], message)
-        send_notification(self.webhook_url, "Ders çakışması", message, COLOR_WARNING,
+        send_notification(self._channels, "Ders çakışması", message, COLOR_WARNING,
                           lesson["desc"], lesson["hour"])
 
     # ── Automation Logic ─────────────────────────────────────────────────────
@@ -802,7 +747,7 @@ class AutomationApp:
         self.ui_call(self._display_result, lesson["desc"], result.message)
         if result.success:
             try:
-                notify_launch_requested(self.webhook_url, lesson["desc"], lesson["hour"], result.message)
+                notify_launch_requested(self._channels, lesson["desc"], lesson["hour"], result.message)
             except Exception:
                 logger.warning("Could not queue launch notification")
         return result
@@ -812,19 +757,19 @@ class AutomationApp:
         self._update_status()
 
     def _on_notify_error(self, course_name: str, hour: str, reason: str) -> None:
-        notify_lesson_failed(self.webhook_url, course_name, reason, hour)
+        notify_lesson_failed(self._channels, course_name, reason, hour)
 
     def _on_notify_waiting(self, course_name: str, hour: str) -> None:
-        notify_waiting_for_link(self.webhook_url, course_name, hour)
+        notify_waiting_for_link(self._channels, course_name, hour)
 
     def _on_notify_still_waiting(self, course_name: str, hour: str, minutes_elapsed: int) -> None:
-        notify_still_waiting_for_link(self.webhook_url, course_name, hour, minutes_elapsed)
+        notify_still_waiting_for_link(self._channels, course_name, hour, minutes_elapsed)
 
     def _on_notify_missed(self, course_name: str, hour: str, reason: str) -> None:
-        notify_lesson_missed(self.webhook_url, course_name, hour, reason)
+        notify_lesson_missed(self._channels, course_name, hour, reason)
 
     def _on_notify_auth_failed(self, course_name: str, hour: str) -> None:
-        notify_auth_failed(self.webhook_url, course_name, hour)
+        notify_auth_failed(self._channels, course_name, hour)
 
     def _on_auth_failed_alert(self) -> None:
         self.show_error(

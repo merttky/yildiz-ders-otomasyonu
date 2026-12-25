@@ -41,14 +41,12 @@ class SchedulerV22Tests(unittest.TestCase):
         self.engine.notify_missed_callback.assert_called_once()
         self.join.assert_called_once()
 
-    def test_skip_then_dated_lesson_beyond_week(self):
-        self.lesson["skip_dates"] = ["2026-10-12", "2026-10-19"]
+    def test_dated_lesson_beyond_week(self):
         other = {"hour": "08:00", "desc": "B", "date": "2026-10-26"}
-        self.schedule["Monday"].append(other)
+        self.schedule["Monday"] = [other]
         self.assertEqual(self.check(0), [])
         self.assertEqual(self.engine.get_next_lesson(self.now)["date"], "2026-10-26")
         self.assertEqual(self.check(14 * 1440 - 60), [other])
-        self.schedule["Monday"] = [other]
         self.assertIsNone(self.engine.get_next_lesson(dt.datetime(2026, 10, 27)))
 
     def test_overlap_waits_until_priority_ends(self):

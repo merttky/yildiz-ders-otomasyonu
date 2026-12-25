@@ -93,16 +93,6 @@ class SchedulePreview:
         return self.before != self.after
 
 
-def schedules_for_sync() -> List[Dict]:
-    courses = {}
-    for lessons in load_schedule(strict=True).values():
-        for lesson in lessons:
-            number = lesson.get("program_no")
-            if number:
-                courses.setdefault(number, {"name": lesson["desc"], "no": number})
-    return list(courses.values())
-
-
 def _classify_slots(slots, today):
     """Only a current recurring pattern supports retiring existing hours."""
     weekly, single, recent = {}, {}, {}
@@ -161,23 +151,9 @@ def _merge_course(schedule, name, number, proposed, replace, retain):
         schedule[day].remove(lesson)
         changes.append("Kaldırılacak • " + _slot_label(day, lesson))
 
-    # Pair changed weekly hours chronologically within each day. Each skip belongs
-    # to only one class, even when multiple hours move at once.
-    old_weekly = [key for key in removed if not key[2]]
-    new_weekly = [key for key in proposed if not key[2] and key not in existing]
-    moved = {}
-    for day in DAYS_CANONICAL:
-        old = sorted(key for key in old_weekly if key[0] == day)
-        new = sorted(key for key in new_weekly if key[0] == day)
-        moved.update(zip(new, old))
-    unmatched_old = set(old_weekly) - set(moved.values())
-    unmatched_new = set(new_weekly) - set(moved)
-    if len(unmatched_old) == len(unmatched_new) == 1:
-        moved[unmatched_new.pop()] = unmatched_old.pop()
-
     for (day, hour, date), end in proposed.items():
         if date and ((day, hour, None) in existing or (day, hour, None) in proposed):
-            # One isolated occurrence must not duplicate a weekly slot or undo a skip.
+            # One isolated occurrence must not duplicate a weekly slot.
             continue
         original = existing.get((day, hour, date))
         if original:
@@ -195,19 +171,8 @@ def _merge_course(schedule, name, number, proposed, replace, retain):
             lesson["end_time"] = end
         if date:
             lesson["date"] = date
-        else:
-            previous = removed.get(moved.get((day, hour, None)), {})
-            if previous.get("skip_dates"):
-                lesson["skip_dates"] = previous["skip_dates"]
         schedule.setdefault(day, []).append(lesson)
         changes.append("Eklenecek • " + _slot_label(day, lesson))
-        if lesson.get("skip_dates"):
-            for skipped in lesson["skip_dates"]:
-                if datetime.date.fromisoformat(skipped).weekday() == DAYS_CANONICAL.index(day):
-                    changes.append(f"Atlama korunacak • {skipped}")
-                else:
-                    changes.append(f"{skipped} tarihli atlama yeni gün için geçerli değil. "
-                                   "Gerekirse yeni tarihi listeden atlayın.")
     return changes
 
 
@@ -243,6 +208,6 @@ def apply_schedule_preview(preview: SchedulePreview) -> str:
     if not preview.changed:
         return preview.summary
     if load_schedule(strict=True) != preview.before:
-        raise ValueError("Yerel program değişti. LMS karşılaştırmasını yeniden yapın.")
+        raise ValueError("Yerel program değişti. Derslerinizi yeniden getirin.")
     save_schedule(preview.after)
     return "Ders programı güncellendi."

@@ -48,7 +48,7 @@ jobs:
 
       - name: Import all project modules
         run: |
-          python -c "import main, scheduler, ytu_client, config, credentials, schedule_store, turkish_utils, zoom_launcher, discord_notifier; print('All modules imported successfully')"
+          python -c "import main, scheduler, ytu_client, config, credentials, schedule_store, turkish_utils, zoom_launcher, discord_notifier, telegram_notifier; print('All modules imported successfully')"
 
   test-windows-launcher:
     name: Windows Launcher Script Test

@@ -466,7 +466,6 @@ class LessonScheduler:
         today = current.date()
         schedule = load_schedule(self.schedule_file)
         candidates = {today - datetime.timedelta(days=1), today}
-        week = datetime.timedelta(days=7)
         for weekday, day in enumerate(DAYS_CANONICAL):
             for lesson in schedule.get(day, []):
                 if lesson.get("date"):
@@ -476,9 +475,6 @@ class LessonScheduler:
                 else:
                     # Today is already covered, including any remaining lessons.
                     date = today + datetime.timedelta(days=(weekday - today.weekday()) % 7 or 7)
-                    skipped = set(lesson.get("skip_dates", []))
-                    while date.isoformat() in skipped:
-                        date += week
                     candidates.add(date)
 
         for date in sorted(candidates):

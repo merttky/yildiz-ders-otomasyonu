@@ -20,6 +20,7 @@ logger = logging.getLogger(__name__)
 SERVICE_NAME = "YILDIZ_Ders_Otomasyonu"
 
 WEBHOOK_SERVICE = SERVICE_NAME + ".discord"
+TELEGRAM_SERVICE = SERVICE_NAME + ".telegram"
 
 try:
     import keyring
@@ -103,7 +104,8 @@ def _store_secret(service: str, account: str, value: str) -> None:
         raise RuntimeError("Keyring write could not be verified")
 
 
-def _save(username: Optional[str], password: str, webhook_url: Optional[str]) -> bool:
+def _save(username: Optional[str], password: str, webhook_url: Optional[str],
+          telegram: Optional[Tuple[str, str]] = None) -> bool:
     settings = _load_json_settings()
     if settings is None or not KEYRING_AVAILABLE:
         return False
@@ -130,6 +132,15 @@ def _save(username: Optional[str], password: str, webhook_url: Optional[str]) ->
                 keyring.delete_password(WEBHOOK_SERVICE, "webhook")
             settings["webhook_in_keyring"] = bool(url)
             settings.pop("discord_webhook_url", None)
+        if telegram is not None:
+            token, chat_id = telegram
+            if token and chat_id:
+                _store_secret(TELEGRAM_SERVICE, "bot_token", token)
+                settings["telegram_chat_id"] = chat_id
+            else:
+                if keyring.get_password(TELEGRAM_SERVICE, "bot_token"):
+                    keyring.delete_password(TELEGRAM_SERVICE, "bot_token")
+                settings.pop("telegram_chat_id", None)
         _save_json_atomic(settings, CREDENTIALS_FILE)
         return True
     except Exception:
@@ -189,6 +200,17 @@ def load_webhook_url() -> str:
     return _webhook(_load_json_settings() or {})
 
 
+def save_telegram(token: str, chat_id: str) -> bool:
+    """Keep the bot token in the keyring only. Empty values turn Telegram off."""
+    return _save(None, "", None, (token.strip(), chat_id.strip()))
+
+
+def load_telegram() -> Tuple[str, str]:
+    chat_id = (_load_json_settings() or {}).get("telegram_chat_id", "")
+    token = _get_secret(TELEGRAM_SERVICE, "bot_token") if chat_id else ""
+    return (token, chat_id) if token else ("", "")
+
+
 def clear_credentials() -> None:
     """Do not automatically reimport a retained legacy shelf after clearing."""
     settings = _load_json_settings() or {}
@@ -196,6 +218,8 @@ def clear_credentials() -> None:
         accounts = [(SERVICE_NAME, settings.get("username"))]
         if settings.get("webhook_in_keyring"):
             accounts.append((WEBHOOK_SERVICE, "webhook"))
+        if settings.get("telegram_chat_id"):
+            accounts.append((TELEGRAM_SERVICE, "bot_token"))
         for service, account in accounts:
             if account:
                 try:

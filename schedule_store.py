@@ -125,58 +125,20 @@ def validate_lesson_entry(lesson: dict) -> Optional[dict]:
         result["source"] = "lms"
 
     # Invalid dates must not silently turn a one-off into a weekly lesson.
-    skipped = lesson.get("skip_dates", [])
-    if not isinstance(skipped, list):
-        return None
-    try:
-        for value in skipped + ([lesson["date"]] if "date" in lesson else []):
-            if datetime.date.fromisoformat(value).isoformat() != value:
-                return None
-    except (ValueError, TypeError):
-        return None
     if "date" in lesson:
+        try:
+            if datetime.date.fromisoformat(lesson["date"]).isoformat() != lesson["date"]:
+                return None
+        except (ValueError, TypeError):
+            return None
         result["date"] = lesson["date"]
-    if skipped:
-        result["skip_dates"] = sorted(set(skipped))
     return result
 
 
 def lessons_for_date(schedule: Dict[str, List[dict]], date: datetime.date) -> List[dict]:
     day = DAYS_CANONICAL[date.weekday()]
     target = date.isoformat()
-    return [entry for entry in schedule.get(day, [])
-            if entry.get("date", target) == target and target not in entry.get("skip_dates", [])]
-
-
-def toggle_skip(day: str, index: int, date: datetime.date, expected: dict) -> None:
-    """Skip or restore one date, without changing the weekly pattern."""
-    schedule = load_schedule(strict=True)
-    entries = schedule.get(day, [])
-    if (not 0 <= index < len(entries) or entries[index] != expected or
-            day != DAYS_CANONICAL[date.weekday()] or "date" in expected):
-        raise ValueError("Ders değişti. Programı kontrol edin.")
-    item = entries[index]
-    skipped = set(item.get("skip_dates", [])) ^ {date.isoformat()}
-    if skipped:
-        item["skip_dates"] = sorted(skipped)
-    else:
-        item.pop("skip_dates", None)
-    save_schedule(schedule)
-
-
-def add_makeup(lesson: dict, date: datetime.date, start: str, end: str) -> None:
-    """Copy course identity, without inheriting weekly exceptions or sync ownership."""
-    item = validate_lesson_entry(dict(desc=lesson["desc"], program_no=lesson.get("program_no"),
-                                      date=date.isoformat(), hour=start, end_time=end))
-    if not item:
-        raise ValueError("Saatleri 09:00 biçiminde girin. Bitiş aynı gün ve başlangıçtan sonra olmalı.")
-    schedule = load_schedule(strict=True)
-    for other in lessons_for_date(schedule, date):
-        if (other["hour"] == item["hour"] and
-                (other.get("program_no") or other["desc"]) == (item.get("program_no") or item["desc"])):
-            raise ValueError("Bu ders aynı saatte zaten kayıtlı.")
-    schedule.setdefault(DAYS_CANONICAL[date.weekday()], []).append(item)
-    save_schedule(schedule)
+    return [entry for entry in schedule.get(day, []) if entry.get("date", target) == target]
 
 
 def sort_schedule(schedule: Dict[str, List[dict]]) -> Dict[str, List[dict]]:

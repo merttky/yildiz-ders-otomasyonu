@@ -13,7 +13,7 @@ from typing import Optional
 
 # ── App Info ─────────────────────────────────────────────────────────────────
 APP_NAME = "YILDIZ Ders Otomasyonu"
-APP_VERSION = "v2.2.0"
+APP_VERSION = "v2.3.0"
 
 # ── Paths ────────────────────────────────────────────────────────────────────
 BASE_DIR = Path(__file__).parent.absolute()
@@ -115,6 +115,7 @@ class RedactingFormatter(logging.Formatter):
     """Redact the complete rendered record, including exception text."""
     _patterns = (
         (r"(?i)(/webhooks?/)[^\s'\"<>]+", r"\1[REDACTED]"),
+        (r"(?i)(/bot)[0-9]+(?::|%3A)[\w-]+", r"\1[REDACTED]"),
         (r"([?])[^\s'\"<>]+", r"\1[REDACTED]"),
         (r"[\w.+%-]+@[\w.-]+", "[REDACTED]"),
         (r"(?i)(\bbearer\s+)[^\s'\";,]+", r"\1[REDACTED]"),

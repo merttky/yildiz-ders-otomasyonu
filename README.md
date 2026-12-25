@@ -1,21 +1,19 @@
-# YILDIZ Ders Otomasyonu v2.2.0
+# YILDIZ Ders Otomasyonu v2.3.0
 
 Yıldız Teknik Üniversitesi LMS üzerindeki ders bağlantılarını takip eden ve Zoom’u başlatan masaüstü uygulaması.
 
 Uygulama ders saatinde Zoom’a açma isteği gönderir. Toplantıya kabul edildiğinizi veya yoklamanın işlendiğini doğrulayamaz.
 
-## v2.2 ile programı yönetme
+## Programı yönetme
 
-- **Programı Karşılaştır** düğmesi, LMS numarası kayıtlı derslerin gün ve saatlerini siz istediğinizde kontrol eder. Önizlemede eklenen, değişen ve kaldırılacak saatleri inceleyin. **Değişiklikleri uygula** ile kaydedin. **Kapat** ile çıkarsanız program aynı kalır.
-- **Tek ders atlama** için haftalık dersin satırını seçin ve **Atla** düğmesindeki tarihi kontrol edin. **Geri al** ile o tarihi yeniden etkinleştirebilirsiniz. Gün değişirse eski atlama tarihi yeni güne uygulanmaz.
-- **Telafi ekle** ile seçili ders için tek seferlik bir tarih (GG.AA.YYYY), başlangıç ve bitiş saati girin. Bitiş aynı gün olmalıdır. Telafi eklemek haftalık dersi iptal etmez.
-- **Çevrimdışı Prova**, örnek bir dersle bağlantı beklemeyi, Zoom bağlantısının dönüşümünü ve tekrar açma engelini sınar. Prova kendi geçici dosyalarını kullanır, LMS’ye bağlanmaz, Zoom’u açmaz ve Discord’a mesaj göndermez. Normal otomasyon çalışmayı sürdürür.
+- Ders saatleri değiştiğinde veya LMS’ye telafi eklendiğinde **Derslerimi Getir (API)** ile dersi yeniden seçin. Önizlemede eklenen, değişen ve kaldırılacak saatleri görürsünüz. Program yalnızca **Değişiklikleri uygula** ile güncellenir.
+- **Çevrimdışı Prova**, örnek bir dersle bağlantı beklemeyi, Zoom bağlantısının dönüşümünü ve tekrar açma engelini sınar. Prova kendi geçici dosyalarını kullanır, LMS’ye bağlanmaz, Zoom’u açmaz ve Discord’a veya Telegram’a mesaj göndermez. Normal otomasyon çalışmayı sürdürür.
 
 Mevcut haftalık programınızı kullanmaya devam edebilirsiniz. LMS’de tek bir gelecek tarihi görünen yeni saat, tek seferlik önerilir. Yalnızca yakın geçmişte görünen saatler haftalık önerilebilir. Önizlemedeki tekrar türlerini ve kaldırılacak saatleri onaylamadan önce kontrol edin. LMS boş ya da okunamayan bir yanıt verirse ilgili dersin kayıtları korunur.
 
 ## Ders takibi
 
-- Uygulama, dersten 10 dakika önce başlayıp 5 dakika önce sona eren aralıkta bir kez LMS oturumunu, ders eşleşmesini ve standart konumlardaki Zoom kurulumunu kontrol eder. Sorun varsa arayüzde ve ayarlıysa Discord’da uyarı verir.
+- Uygulama, dersten 10 dakika önce başlayıp 5 dakika önce sona eren aralıkta bir kez LMS oturumunu, ders eşleşmesini ve standart konumlardaki Zoom kurulumunu kontrol eder. Sorun varsa arayüzde ve ayarlıysa Discord’da ve Telegram’da uyarı verir.
 - Otomatik takip dersten 5 dakika önce, **Şimdi Derse Gir** ise 15 dakika önce etkinleşir. İkisi de kayıtlı bitiş saatinde sona erer. Bitişi bilinmeyen eski derslerde başlangıçtan itibaren otomatik takip 45 dakika, elle açma 60 dakika sürer.
 - Çakışmada önce başlayan ders, başlangıçlar aynıysa listedeki ilk ders önceliklidir. Bağlantı hâlâ bulunamamışsa ikinci ders kendi başlangıcında denenebilir. İlk ders için açma isteği gönderilmişse ikinci ders, ilk ders bittikten sonra hâlâ devam ediyorsa denenir. Elle seçim için ilgili satırı seçip **Şimdi Derse Gir** düğmesine basın ve seçiminizi onaylayın.
 - **Ders sırasında uykuya geçmeyi önle** seçeneği her açılışta kapalıdır. Açarsanız macOS ve Windows’ta dersten 10 dakika öncesinden otomatik takibin sonuna kadar bilgisayarın boşta kalınca uyumasını önlemeye çalışır. Uyuyan bilgisayarı uyandırmaz. Dizüstü bilgisayarın kapağını açık bırakın.
@@ -61,8 +59,18 @@ Mikrofon ve kameranın yanlışlıkla açılmasını önlemek için Zoom ayarlar
 
 1. Okul e-postanızı ve şifrenizi girip **Bilgileri Kaydet** düğmesine basın.
 2. **Derslerimi Getir (API)** ile derslerinizi seçin. **Seçilenleri Ekle** düğmesine basın ve önizlemeyi kontrol edip **Değişiklikleri uygula** ile kaydedin.
-3. İsterseniz **Ayarlar (Webhook)** penceresinden Discord bildirimlerini açın. Bağlantı bekleme, ders çakışması ve açma isteğinin sonucu gibi durumları buradan takip edebilirsiniz.
+3. İsterseniz **Bildirim Ayarları** penceresinden Discord’u, Telegram’ı veya ikisini birden açın. Bağlantı bekleme, ders çakışması ve açma isteğinin sonucu gibi durumları buradan takip edebilirsiniz.
 4. Uygulamayı açık, bilgisayarı uyanık ve internete bağlı bırakın.
+
+---
+
+### Telegram bildirimleri
+
+1. Telegram’da **@BotFather**’a `/newbot` yazın, adımları tamamlayın ve verdiği token’ı **Bildirim Ayarları** penceresine yapıştırın.
+2. Oluşturduğunuz botu açıp **Başlat**’a basın.
+3. **Sohbeti Bul** düğmesine basın ve gösterilen hesabın sizin olduğunu onaylayın. **Test Et** ile deneyip **Kaydet**’e basın.
+
+Token sistem parola kasasında saklanır. Token’ı bilen kişi botunuzu yönetebilir, bu yüzden paylaşmayın. Bot yalnızca bildirim gönderir, komut almaz.
 
 ---
 

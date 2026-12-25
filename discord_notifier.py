@@ -1,15 +1,17 @@
 """
-Discord Webhook Notifier for YILDIZ Ders Otomasyonu
-Provides non-blocking (asynchronous) webhook notifications and uses timezone-aware timestamps.
+Notifications for YILDIZ Ders Otomasyonu
+Sends each notification to Discord and/or Telegram on a background pool.
 """
 from __future__ import annotations
 
 import logging
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import requests
+
+from telegram_notifier import send_message
 
 logger = logging.getLogger(__name__)
 
@@ -20,7 +22,21 @@ COLOR_ERROR = 0xE74C3C    # Red
 COLOR_INFO = 0x3498DB     # Blue
 
 # Background thread pool executor for non-blocking notifications
-_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="discord_notify")
+_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="notify")
+
+
+class Channels(NamedTuple):
+    webhook_url: str = ""
+    telegram_token: str = ""
+    telegram_chat_id: str = ""
+
+
+def _plain_text(title: str, message: str, color: int, course_name: Optional[str], hour: Optional[str]) -> str:
+    icon = {COLOR_SUCCESS: "✅", COLOR_WARNING: "⚠️", COLOR_ERROR: "❌"}.get(color, "ℹ️")
+    lines = [f"{icon} {title}"]
+    if course_name:
+        lines.append(course_name + (f" · {hour}" if hour else ""))
+    return "\n".join(lines) + "\n\n" + message
 
 
 def _send_notification_sync(
@@ -86,49 +102,27 @@ def _send_notification_sync(
 
 
 def send_notification(
-    webhook_url: str,
+    channels: Channels,
     title: str,
     message: str,
     color: int = COLOR_INFO,
     course_name: Optional[str] = None,
-    hour: Optional[str] = None,
-    async_send: bool = True
+    hour: Optional[str] = None
 ) -> bool:
-    """
-    Send a notification to Discord via webhook.
-    By default (async_send=True), executes on background thread pool to avoid blocking.
-    """
-    if not webhook_url:
-        return False
-
-    if async_send:
-        _executor.submit(
-            _send_notification_sync,
-            webhook_url,
-            title,
-            message,
-            color,
-            course_name,
-            hour,
-            8
-        )
-        return True
-    else:
-        return _send_notification_sync(
-            webhook_url,
-            title,
-            message,
-            color,
-            course_name,
-            hour,
-            8
-        )
+    """Queue the notification on every configured channel; one failing cannot affect the other."""
+    if channels.webhook_url:
+        _executor.submit(_send_notification_sync, channels.webhook_url, title, message, color,
+                         course_name, hour, 8)
+    if channels.telegram_token and channels.telegram_chat_id:
+        _executor.submit(send_message, channels.telegram_token, channels.telegram_chat_id,
+                         _plain_text(title, message, color, course_name, hour))
+    return bool(channels.webhook_url or (channels.telegram_token and channels.telegram_chat_id))
 
 
-def notify_launch_requested(webhook_url: str, course_name: str, hour: str, message: str) -> bool:
+def notify_launch_requested(channels: Channels, course_name: str, hour: str, message: str) -> bool:
     """Only report the launch request, never assert attendance."""
     return send_notification(
-        webhook_url=webhook_url,
+        channels=channels,
         title="Ders bağlantısı açma isteği gönderildi",
         message=message,
         color=COLOR_INFO,
@@ -137,10 +131,10 @@ def notify_launch_requested(webhook_url: str, course_name: str, hour: str, messa
     )
 
 
-def notify_lesson_failed(webhook_url: str, course_name: str, error: str, hour: Optional[str] = None) -> bool:
+def notify_lesson_failed(channels: Channels, course_name: str, error: str, hour: Optional[str] = None) -> bool:
     """Notify when failed to join a lesson."""
     return send_notification(
-        webhook_url=webhook_url,
+        channels=channels,
         title="Ders bağlantısını kontrol edin",
         message=error,
         color=COLOR_ERROR,
@@ -149,10 +143,10 @@ def notify_lesson_failed(webhook_url: str, course_name: str, error: str, hour: O
     )
 
 
-def notify_waiting_for_link(webhook_url: str, course_name: str, hour: str) -> bool:
+def notify_waiting_for_link(channels: Channels, course_name: str, hour: str) -> bool:
     """Notify when lesson window starts and waiting for teacher to start meeting."""
     return send_notification(
-        webhook_url=webhook_url,
+        channels=channels,
         title="Ders Saati Geldi",
         message="Ders takip penceresi başladı, Zoom linki bekleniyor...",
         color=COLOR_INFO,
@@ -162,14 +156,14 @@ def notify_waiting_for_link(webhook_url: str, course_name: str, hour: str) -> bo
 
 
 def notify_still_waiting_for_link(
-    webhook_url: str,
+    channels: Channels,
     course_name: str,
     hour: str,
     minutes_elapsed: int = 15
 ) -> bool:
     """Notify when lesson started 15+ minutes ago and Zoom meeting is still not opened."""
     return send_notification(
-        webhook_url=webhook_url,
+        channels=channels,
         title="Ders Linki Hâlâ Bekleniyor",
         message=f"Ders başlangıcından {minutes_elapsed} dakika geçti, toplantı henüz açılmadı. Kontrol edilmeye devam ediliyor...",
         color=COLOR_WARNING,
@@ -179,14 +173,14 @@ def notify_still_waiting_for_link(
 
 
 def notify_lesson_missed(
-    webhook_url: str,
+    channels: Channels,
     course_name: str,
     hour: str,
     reason: str = "Ders süresi aşıldı, aktif Zoom linki açılmadı"
 ) -> bool:
     """Notify when catch-up window closes without finding an active meeting."""
     return send_notification(
-        webhook_url=webhook_url,
+        channels=channels,
         title="Otomatik takip sona erdi",
         message=reason,
         color=COLOR_ERROR,
@@ -196,13 +190,13 @@ def notify_lesson_missed(
 
 
 def notify_auth_failed(
-    webhook_url: str,
+    channels: Channels,
     course_name: Optional[str] = None,
     hour: Optional[str] = None
 ) -> bool:
     """Notify once when authentication fails, informing that auto-retry is halted to prevent account lockout."""
     return send_notification(
-        webhook_url=webhook_url,
+        channels=channels,
         title="Giriş Başarısız (Hesap Koruması Devrede)",
         message="Kullanıcı adı veya şifre doğrulanamadı. Üniversite hesabınızın kilitlenmesini önlemek için otomatik giriş denemeleri durduruldu!",
         color=COLOR_ERROR,
@@ -211,15 +205,15 @@ def notify_auth_failed(
     )
 
 
-def notify_scheduler_triggered(webhook_url: str, course_name: str, hour: str) -> bool:
+def notify_scheduler_triggered(channels: Channels, course_name: str, hour: str) -> bool:
     """Notify when scheduler triggers a lesson join (alias for notify_waiting_for_link)."""
-    return notify_waiting_for_link(webhook_url, course_name, hour)
+    return notify_waiting_for_link(channels, course_name, hour)
 
 
-def notify_no_link_found(webhook_url: str, course_name: Optional[str] = None) -> bool:
+def notify_no_link_found(channels: Channels, course_name: Optional[str] = None) -> bool:
     """Notify when no Zoom link was found (for manual join button)."""
     return send_notification(
-        webhook_url=webhook_url,
+        channels=channels,
         title="Zoom Linki Bulunamadı",
         message="Aktif ders bulunamadı veya link henüz açılmadı.",
         color=COLOR_WARNING,
