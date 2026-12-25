@@ -1,6 +1,8 @@
 import datetime
 import tempfile
 import unittest
+import threading
+from unittest.mock import Mock
 from pathlib import Path
 
 from schedule_store import save_schedule
@@ -185,16 +187,19 @@ class TestLessonScheduler(unittest.TestCase):
             self.test_schedule_file
         )
 
+        blocked = False
         attempts = 0
         auth_failed_notifs = []
 
         def mock_join_callback(lesson):
-            nonlocal attempts
+            nonlocal attempts, blocked
+            blocked = True
             attempts += 1
             return JoinResult(success=False, status="AUTH_FAILED", message="Bad password")
 
         scheduler = LessonScheduler(
             join_callback=mock_join_callback,
+            auth_blocked=lambda: blocked,
             notify_auth_failed_callback=lambda c, h: auth_failed_notifs.append((c, h)),
             schedule_file=self.test_schedule_file,
             history_file=self.test_history_file,
@@ -206,7 +211,7 @@ class TestLessonScheduler(unittest.TestCase):
         # Cycle 1: Auth fails
         scheduler.check_and_trigger(now)
         self.assertEqual(attempts, 1)
-        self.assertTrue(scheduler.auth_lockout_active)
+        self.assertTrue(blocked)
         self.assertEqual(len(auth_failed_notifs), 1)
 
         # Cycles 2-10: Because auth_lockout_active is True, join_callback is NOT called!
@@ -219,13 +224,72 @@ class TestLessonScheduler(unittest.TestCase):
         self.assertEqual(len(auth_failed_notifs), 1)
 
         # When credentials are updated and lockout reset:
-        scheduler.reset_auth_lockout()
-        self.assertFalse(scheduler.auth_lockout_active)
+        blocked = False
         scheduler.last_attempt_timestamps.clear()
 
         # Next cycle attempts join again
         scheduler.check_and_trigger(now)
         self.assertEqual(attempts, 2)
+
+    def make_scheduler(self, callback, **kwargs):
+        self.lesson = {"hour": "09:00", "desc": "Test"}
+        self.now = datetime.datetime(2026, 10, 12, 9, 10)
+        save_schedule({"Monday": [self.lesson]}, self.test_schedule_file)
+        return LessonScheduler(callback, schedule_file=self.test_schedule_file,
+                               history_file=self.test_history_file, retry_interval_sec=0,
+                               today=lambda: self.now.date(), **kwargs)
+
+    def test_manual_and_automatic_share_launch_guard(self):
+        started, release = threading.Event(), threading.Event()
+
+        def launch(lesson):
+            started.set()
+            release.wait(2)
+            return True
+
+        callback = Mock(side_effect=launch)
+        engine = self.make_scheduler(callback)
+        worker = threading.Thread(target=engine.check_and_trigger, args=(self.now,))
+        worker.start()
+        try:
+            self.assertTrue(started.wait(1))
+            self.assertEqual(engine.attempt(self.lesson, self.now).status, "BUSY")
+        finally:
+            release.set()
+            worker.join(2)
+        self.assertEqual(engine.attempt(self.lesson, self.now).status, "ALREADY")
+        self.assertEqual(callback.call_count, 1)
+        self.assertTrue(engine.attempt(self.lesson, self.now, reopen=True).success)
+
+    def test_unknown_result_pauses_automatic_attempts_even_after_restart(self):
+        callback = Mock(return_value=JoinResult(False, "UNKNOWN"))
+        engine = self.make_scheduler(callback)
+        self.assertEqual(engine.check_and_trigger(self.now), [])
+        self.assertFalse(engine.joined_keys)
+        restarted = self.make_scheduler(callback)
+        restarted.check_and_trigger(self.now)
+        self.assertEqual(callback.call_count, 1)
+        callback.return_value = True
+        self.assertTrue(restarted.attempt(self.lesson, self.now, reopen=True).success)
+
+    def test_technical_error_not_reported_as_waiting_and_recovers(self):
+        failed, waiting = Mock(), Mock()
+        callback = Mock(side_effect=[JoinResult(False, "NETWORK", "offline")] * 3 + [True])
+        engine = self.make_scheduler(callback, notify_error_callback=failed,
+                                     notify_waiting_callback=waiting)
+        for _ in range(4):
+            engine.check_and_trigger(self.now)
+        failed.assert_called_once_with("Test", "09:00", "offline")
+        waiting.assert_not_called()
+        self.assertEqual(len(engine.joined_keys), 1)
+
+    def test_bounded_launch_failures(self):
+        callback = Mock(return_value=JoinResult(False, "LAUNCH_FAILED"))
+        engine = self.make_scheduler(callback)
+        for _ in range(10):
+            engine.check_and_trigger(self.now)
+        self.assertEqual(callback.call_count, 3)
+        self.assertFalse(engine.joined_keys)
 
     def test_pruning_old_keys(self):
         scheduler = LessonScheduler(
@@ -281,6 +345,7 @@ class TestLessonScheduler(unittest.TestCase):
             join_callback=join_cb_2,
             schedule_file=self.test_schedule_file,
             history_file=history_file,
+            today=lambda: now.date(),
         )
 
         # Scheduler 2 must have loaded joined_keys from file on startup!

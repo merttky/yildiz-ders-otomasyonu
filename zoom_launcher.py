@@ -11,6 +11,7 @@ import re
 import subprocess
 import sys
 import webbrowser
+from enum import Enum
 from typing import Optional
 from urllib.parse import parse_qs, quote, urlparse
 
@@ -27,9 +28,18 @@ def is_valid_zoom_host(host: str) -> bool:
     """Verifies that the hostname belongs to zoom.us or a subdomain."""
     if not host:
         return False
-    # Strip port if present
-    clean_host = host.split(':')[0].strip().lower()
-    return bool(ALLOWED_ZOOM_DOMAIN_PATTERN.match(clean_host))
+    name, separator, port = host.partition(':')
+    return (not separator or port == '443') and bool(ALLOWED_ZOOM_DOMAIN_PATTERN.fullmatch(name))
+
+
+def _valid_destination(url: str) -> bool:
+    if not isinstance(url, str) or any(c.isspace() for c in url):
+        return False
+    try:
+        parsed = urlparse(url)
+        return parsed.scheme == 'https' and is_valid_zoom_host(parsed.netloc)
+    except ValueError:
+        return False
 
 
 def convert_to_zoom_protocol(zoom_url: str) -> Optional[str]:
@@ -45,16 +55,12 @@ def convert_to_zoom_protocol(zoom_url: str) -> Optional[str]:
     Returns:
         zoommtg:// protocol URL or None
     """
-    if not zoom_url:
+    if not _valid_destination(zoom_url):
         return None
 
     try:
         parsed = urlparse(zoom_url.strip())
-        host = parsed.netloc or 'zoom.us'
-
-        if not is_valid_zoom_host(host):
-            logger.warning(f"URL is not a recognized Zoom host: {host}")
-            return None
+        host = parsed.hostname
 
         path_parts = [p for p in parsed.path.split('/') if p]
 
@@ -90,104 +96,59 @@ def convert_to_zoom_protocol(zoom_url: str) -> Optional[str]:
 
         return protocol_url
 
-    except Exception as e:
-        logger.warning(f"Failed to convert to Zoom protocol: {e}")
+    except ValueError:
+        logger.warning("Invalid Zoom link format")
         return None
 
 
-def open_with_protocol(zoom_protocol_url: str) -> bool:
-    """
-    Open Zoom using protocol handler (zoommtg://).
-    On Windows: uses os.startfile directly, eliminating cmd.exe '&' separator bugs.
-    On macOS: uses 'open' command.
-    On Linux: uses 'xdg-open' command.
-    """
+class LaunchResult(Enum):
+    REQUESTED = "requested"
+    BROWSER = "browser"
+    UNKNOWN = "unknown"
+    FAILED = "failed"
+    INVALID = "invalid"
+
+
+def open_with_protocol(zoom_protocol_url: str) -> LaunchResult:
+    """Ask the OS to open Zoom. A timeout is not safe to retry automatically."""
     try:
+        if sys.platform == "win32" and hasattr(os, "startfile"):
+            os.startfile(zoom_protocol_url)
+            return LaunchResult.REQUESTED
         if sys.platform == "win32":
-            # On Windows, os.startfile calls ShellExecuteW directly without cmd.exe
-            if hasattr(os, "startfile"):
-                os.startfile(zoom_protocol_url)
-                logger.info("✓ Zoom opened via os.startfile (Windows)")
-                return True
-            else:
-                # Fallback if startfile is not available
-                result = subprocess.run(
-                    ["explorer.exe", zoom_protocol_url],
-                    capture_output=True,
-                    timeout=5
-                )
-                return result.returncode == 0
-
-        elif sys.platform == "darwin":  # macOS
-            result = subprocess.run(
-                ["open", zoom_protocol_url],
-                capture_output=True,
-                text=True,
-                timeout=5
-            )
-            if result.returncode == 0:
-                logger.info("✓ Zoom opened (macOS)")
-                return True
-            else:
-                logger.warning(f"open command returned {result.returncode}: {result.stderr}")
-                return False
-
-        elif sys.platform.startswith("linux"):  # Linux
-            result = subprocess.run(
-                ["xdg-open", zoom_protocol_url],
-                capture_output=True,
-                text=True,
-                timeout=5
-            )
-            if result.returncode == 0:
-                logger.info("✓ Zoom opened (Linux)")
-                return True
-            else:
-                logger.warning(f"xdg-open returned {result.returncode}: {result.stderr}")
-                return False
-
+            command = "explorer.exe"
+        elif sys.platform == "darwin":
+            command = "open"
+        elif sys.platform.startswith("linux"):
+            command = "xdg-open"
         else:
-            logger.warning(f"Unsupported platform for direct protocol: {sys.platform}")
-            return False
+            return LaunchResult.FAILED
 
+        result = subprocess.run([command, zoom_protocol_url], capture_output=True, timeout=5)
+        return LaunchResult.REQUESTED if result.returncode == 0 else LaunchResult.FAILED
     except subprocess.TimeoutExpired:
-        logger.warning("Zoom open command timed out (likely launched successfully)")
-        return True
-    except Exception as e:
-        logger.error(f"Failed to open with protocol handler: {e}")
-        return False
+        logger.warning("Zoom launch timed out, outcome unknown")
+        return LaunchResult.UNKNOWN
+    except OSError:
+        logger.warning("Zoom protocol handler unavailable")
+        return LaunchResult.FAILED
 
 
-def open_with_browser(zoom_url: str) -> bool:
-    """
-    Fallback: Open Zoom URL in default browser.
-    """
+def open_zoom_link(zoom_url: str) -> LaunchResult:
+    """Only fall back to the browser for a trusted Zoom HTTPS destination."""
+    if not _valid_destination(zoom_url):
+        logger.warning("Rejected invalid Zoom destination")
+        return LaunchResult.INVALID
+
+    logger.info("Requesting Zoom launch")
+    protocol_url = convert_to_zoom_protocol(zoom_url)
+    if protocol_url:
+        result = open_with_protocol(protocol_url)
+        if result != LaunchResult.FAILED:
+            return result
+
     try:
-        webbrowser.open(zoom_url)
-        logger.info("✓ Zoom link opened in browser (fallback)")
-        return True
-    except Exception as e:
-        logger.error(f"Failed to open in browser: {e}")
-        return False
-
-
-def open_zoom_link(zoom_url: str) -> bool:
-    """
-    Opens Zoom meeting link using protocol handler first, with fallback to browser.
-    """
-    if not zoom_url:
-        logger.error("Zoom URL is empty")
-        return False
-
-    logger.info(f"Opening Zoom link: {zoom_url[:70]}...")
-
-    # Attempt protocol launch
-    zoom_protocol_url = convert_to_zoom_protocol(zoom_url)
-    if zoom_protocol_url:
-        logger.debug(f"Attempting protocol launch: {zoom_protocol_url[:70]}...")
-        if open_with_protocol(zoom_protocol_url):
-            return True
-        logger.info("Protocol launch did not succeed; falling back to default browser")
-
-    # Fallback to browser
-    return open_with_browser(zoom_url)
+        return LaunchResult.BROWSER if webbrowser.open(zoom_url) else LaunchResult.FAILED
+    except Exception:
+        logger.warning("Browser launch failed")
+        return LaunchResult.FAILED

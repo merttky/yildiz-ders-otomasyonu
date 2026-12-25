@@ -1,19 +1,19 @@
 """
 YILDIZ Ders Otomasyonu - Main GUI & Application
-v2.0 - Selenium-free, Lightweight & Thread-Safe
+v2.1 - Selenium-free, Lightweight & Thread-Safe
 """
 from __future__ import annotations
 
 import datetime
 import logging
-import os
-import sys
+import queue
 import threading
 from typing import Dict, List, Optional, Tuple
 
 import tkinter as tk
 from tkinter import messagebox, ttk
 
+from automation_service import ERROR_MESSAGES, import_schedules, launch_lesson
 from config import (
     APP_NAME,
     APP_VERSION,
@@ -22,19 +22,15 @@ from config import (
     setup_logging,
 )
 from credentials import (
-    clear_credentials,
     load_credentials,
-    load_webhook_url,
-    migrate_legacy_shelve_if_needed,
     save_credentials,
     save_webhook_url,
 )
 from discord_notifier import (
     notify_auth_failed,
     notify_lesson_failed,
-    notify_lesson_joined,
+    notify_launch_requested,
     notify_lesson_missed,
-    notify_no_link_found,
     notify_still_waiting_for_link,
     notify_waiting_for_link,
     test_webhook,
@@ -45,11 +41,9 @@ from schedule_store import (
     get_current_day,
     get_day_display_name,
     load_schedule,
-    save_schedule,
 )
 from scheduler import JoinResult, LessonScheduler
 from ytu_client import YTUSessionManager
-from zoom_launcher import open_zoom_link
 
 logger = logging.getLogger(__name__)
 
@@ -79,7 +73,10 @@ class AutomationApp:
 
         # Thread-safe session manager
         self.session_manager: Optional[YTUSessionManager] = None
-        self._automation_lock = threading.Lock()
+        self._events = queue.SimpleQueue()
+        self._last_launch = ""
+        self._closing = False
+        self._saving = False
         self._status_after_id: Optional[str] = None
 
         # Build UI layout
@@ -87,13 +84,13 @@ class AutomationApp:
         self._build_ui()
 
         # Initialize credentials and data
-        migrate_legacy_shelve_if_needed()
         self._load_saved_credentials()
-        self.refresh_lesson_list()
 
         # Initialize background scheduler with anti-spam and circuit breaker callbacks
         self.scheduler = LessonScheduler(
             join_callback=self._scheduler_join_callback,
+            auth_blocked=self._auth_blocked,
+            notify_error_callback=self._on_notify_error,
             notify_waiting_callback=self._on_notify_waiting,
             notify_still_waiting_callback=self._on_notify_still_waiting,
             notify_missed_callback=self._on_notify_missed,
@@ -101,7 +98,8 @@ class AutomationApp:
             on_auth_failed_alert=self._on_auth_failed_alert,
         )
         self.scheduler.start()
-        self._update_status()
+        self.refresh_lesson_list()
+        self._drain_events()
 
         # Bind window close event
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -110,7 +108,19 @@ class AutomationApp:
 
     def ui_call(self, func, *args, **kwargs) -> None:
         """Schedules a function to run on the Tkinter main thread."""
-        self.root.after(0, lambda: func(*args, **kwargs))
+        self._events.put((func, args, kwargs))
+
+    def _drain_events(self) -> None:
+        while not self._closing:
+            try:
+                func, args, kwargs = self._events.get_nowait()
+            except queue.Empty:
+                self.root.after(100, self._drain_events)
+                return
+            try:
+                func(*args, **kwargs)
+            except Exception:
+                logger.exception("UI callback failed")
 
     def show_info(self, title: str, message: str) -> None:
         self.ui_call(messagebox.showinfo, title, message)
@@ -182,7 +192,7 @@ class AutomationApp:
         ).pack(pady=2)
 
         # 3. Status indicator (row 5)
-        self.status_label = tk.Label(self.root, text="● Scheduler aktif", anchor="w")
+        self.status_label = tk.Label(self.root, text="Otomasyon hazırlanıyor", anchor="w", wraplength=340, justify="left")
         self.status_label.grid(row=5, column=0, columnspan=2, padx=10, pady=(8, 2), sticky="ew")
 
         # 4. Lesson listbox (rows 6 & 7)
@@ -202,7 +212,7 @@ class AutomationApp:
     # ── Credentials ──────────────────────────────────────────────────────────
 
     def _load_saved_credentials(self) -> None:
-        username, password, _ = load_credentials()
+        username, password, self.webhook_url = load_credentials()
         if username:
             self.username_entry.delete(0, tk.END)
             self.username_entry.insert(0, username)
@@ -211,7 +221,7 @@ class AutomationApp:
             self.password_entry.insert(0, password)
 
         if username and password:
-            self._get_or_create_session(username, password)
+            self.session_manager = YTUSessionManager(username, password)
 
     def save_user_credentials(self) -> None:
         username = self.username_entry.get().strip()
@@ -221,24 +231,60 @@ class AutomationApp:
             self.show_warning("Uyarı", "Kullanıcı adı ve şifre boş olamaz!")
             return
 
-        save_credentials(username=username, password=password)
-        session = self._get_or_create_session(username, password)
-        session.reset_auth_lockout()
-        self.scheduler.reset_auth_lockout()
-        self.show_info("Bilgi", "Kullanıcı bilgileri kaydedildi ve hesap koruması sıfırlandı!")
-        logger.info(f"Credentials saved and lockout reset for: {username}")
+        if self._saving:
+            return
+        self._saving = True
+        session = self.session_manager
 
-    def _get_or_create_session(self, username: str, password: str) -> YTUSessionManager:
-        if self.session_manager is None:
-            self.session_manager = YTUSessionManager(username, password)
+        def worker():
+            try:
+                saved = save_credentials(username=username, password=password)
+                if session is None:
+                    updated = YTUSessionManager(username, password)
+                else:
+                    session.update_credentials(username, password)
+                    session.reset_auth_lockout()
+                    updated = session
+                self.ui_call(self._save_finished, updated, saved)
+            except Exception:
+                self.ui_call(self._save_finished, None, False)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _save_finished(self, session: Optional[YTUSessionManager], saved: bool) -> None:
+        self._saving = False
+        if session is None:
+            self.show_error("Hata", "Giriş bilgileri güncellenemedi.")
+            return
+        self.session_manager = session
+        self._last_launch = ""
+        self._update_status()
+        if saved:
+            self.show_info("Bilgi", "Bilgiler kaydedildi. Oturum ilk istekte doğrulanacak.")
         else:
-            self.session_manager.update_credentials(username, password)
-        return self.session_manager
+            self.show_warning("Kayıt tamamlanamadı", "Güvenli kayıt yapılamadı. Girdiğiniz bilgiler "
+                              "bu oturumda kullanılacak. Sistem parola kasasını kontrol edin.")
+
+    def _auth_blocked(self) -> bool:
+        return self._saving or bool(self.session_manager and (
+            self.session_manager.auth_failed or self.session_manager.last_error == "LOGIN_UNCONFIRMED"
+        ))
+
+    def _saved_session(self) -> Optional[YTUSessionManager]:
+        if self._saving:
+            self.show_info("Bilgi", "Giriş bilgileri kaydediliyor. Lütfen bekleyin.")
+            return None
+        session = self.session_manager
+        if not session or (self.username_entry.get().strip(), self.password_entry.get()) != (
+                session.username, session.password):
+            self.show_warning("Bilgiler kaydedilmedi", "Önce Bilgileri Kaydet düğmesine basın.")
+            return None
+        return session
 
     # ── Settings Window ──────────────────────────────────────────────────────
 
     def open_settings_window(self) -> None:
-        current_url = load_webhook_url()
+        current_url = self.webhook_url
 
         settings_window = tk.Toplevel(self.root)
         settings_window.title("Ayarlar - Discord Webhook")
@@ -262,7 +308,7 @@ class AutomationApp:
         url_frame.pack(fill="x", padx=20, pady=10)
 
         tk.Label(url_frame, text="Webhook URL:").pack(side="left")
-        url_entry = tk.Entry(url_frame, width=50)
+        url_entry = tk.Entry(url_frame, width=50, show="*")
         url_entry.pack(side="left", padx=10, fill="x", expand=True)
         url_entry.insert(0, current_url)
 
@@ -274,23 +320,33 @@ class AutomationApp:
             if not url:
                 messagebox.showwarning("Uyarı", "Webhook URL'i giriniz!")
                 return
-            if test_webhook(url):
-                messagebox.showinfo("Başarılı", "Test bildirimi gönderildi!\nDiscord kanalınızı kontrol edin.")
-            else:
-                messagebox.showerror("Hata", "Webhook testi başarısız.\nURL'i kontrol edin.")
+
+            def done(ok):
+                if settings_window.winfo_exists():
+                    test_button.config(state="normal")
+                    if ok:
+                        messagebox.showinfo("Başarılı", "Test bildirimi gönderildi!")
+                    else:
+                        messagebox.showerror("Hata", "Webhook testi başarısız. Adresi kontrol edin.")
+
+            test_button.config(state="disabled")
+            threading.Thread(target=lambda: self.ui_call(done, test_webhook(url)), daemon=True).start()
 
         def on_save():
             url = url_entry.get().strip()
-            save_webhook_url(url)
-            messagebox.showinfo("Bilgi", "Webhook ayarları kaydedildi!")
+            if not save_webhook_url(url):
+                messagebox.showerror("Kayıt başarısız", "Webhook ayarı kaydedilemedi. Sistem kasasını kontrol edin.")
+                return
+            self.webhook_url = url
+            messagebox.showinfo("Bilgi", "Webhook kaydedildi." if url else "Bildirimler kapatıldı.")
             settings_window.destroy()
 
         def on_clear():
             url_entry.delete(0, tk.END)
-            save_webhook_url("")
-            messagebox.showinfo("Bilgi", "Webhook devre dışı bırakıldı.")
+            on_save()
 
-        ttk.Button(btn_frame, text="Test Et", command=on_test, width=12).pack(side="left", padx=5)
+        test_button = ttk.Button(btn_frame, text="Test Et", command=on_test, width=12)
+        test_button.pack(side="left", padx=5)
         ttk.Button(btn_frame, text="Kaydet", command=on_save, width=12).pack(side="left", padx=5)
         ttk.Button(btn_frame, text="Temizle", command=on_clear, width=12).pack(side="left", padx=5)
 
@@ -309,8 +365,7 @@ class AutomationApp:
                 self.lesson_listbox.insert(tk.END, text)
                 self.lesson_mapping.append((day, idx))
 
-        if hasattr(self, "_update_status"):
-            self._update_status()
+        self._update_status()
 
     def _update_status(self) -> None:
         """Periodic status indicator update running on Tk main thread."""
@@ -323,7 +378,13 @@ class AutomationApp:
 
         try:
             is_active = bool(self.scheduler and self.scheduler.is_running)
-            status_prefix = "● Scheduler aktif" if is_active else "○ Scheduler durdu"
+            status_prefix = "● Otomasyon açık" if is_active else "○ Otomasyon durdu"
+            if self._saving:
+                status_prefix = "Bilgiler kaydediliyor"
+            elif self._auth_blocked():
+                status_prefix = "Giriş kontrolü gerekli · Otomasyon duraklatıldı"
+            elif not self.session_manager:
+                status_prefix = "Giriş bilgileri gerekli"
 
             next_lesson = self.scheduler.get_next_lesson() if self.scheduler else None
             if not next_lesson:
@@ -336,7 +397,7 @@ class AutomationApp:
                 delta_sec = next_lesson.get("delta_seconds", 0)
 
                 if is_now:
-                    detail = f"Devam ediyor: {desc} · {hour}"
+                    detail = f"Takip aralığı: {desc} · {hour}"
                 else:
                     time_str = format_delta_time(delta_sec)
                     if day_label == "bugün":
@@ -349,6 +410,8 @@ class AutomationApp:
                 status_text = f"{status_prefix} · {detail}"
 
             if hasattr(self, "status_label"):
+                if self._last_launch:
+                    status_text += "\n" + self._last_launch
                 self.status_label.config(text=status_text)
         except Exception as e:
             logger.debug(f"Status update error: {e}")
@@ -372,14 +435,9 @@ class AutomationApp:
     # ── Course Selector (LMS API) ────────────────────────────────────────────
 
     def open_course_selector(self) -> None:
-        username = self.username_entry.get().strip()
-        password = self.password_entry.get()
-
-        if not username or not password:
-            self.show_warning("Uyarı", "Önce kullanıcı bilgilerini girin!")
+        session = self._saved_session()
+        if not session:
             return
-
-        session = self._get_or_create_session(username, password)
 
         # Progress window on main thread
         progress_window = tk.Toplevel(self.root)
@@ -391,28 +449,19 @@ class AutomationApp:
         progress_label = tk.Label(progress_window, text="Dersler API'den çekiliyor...\nLütfen bekleyin.")
         progress_label.pack(expand=True)
 
+        def on_done(courses, error):
+            progress_window.destroy()
+            if not courses:
+                messagebox.showwarning("Dersler alınamadı", ERROR_MESSAGES.get(error, "Ders bulunamadı."))
+            else:
+                self._show_course_selection_dialog(courses)
+
         def fetch_worker():
             try:
                 courses = session.get_courses_safe()
-
-                def on_done():
-                    progress_window.destroy()
-                    if not courses:
-                        messagebox.showwarning(
-                            "Uyarı",
-                            "Hiç ders bulunamadı!\n\nKullanıcı adı ve şifrenizi kontrol edin."
-                        )
-                        return
-                    self._show_course_selection_dialog(courses)
-
-                self.ui_call(on_done)
-
-            except Exception as e:
-                def on_fail():
-                    progress_window.destroy()
-                    messagebox.showerror("Hata", f"Dersler çekilemedi:\n{e}")
-
-                self.ui_call(on_fail)
+                self.ui_call(on_done, courses, session.last_error)
+            except Exception:
+                self.ui_call(on_done, [], "SERVER")
 
         threading.Thread(target=fetch_worker, daemon=True).start()
 
@@ -483,9 +532,9 @@ class AutomationApp:
         Background worker to fetch schedules for selected courses
         without blocking the UI.
         """
-        username = self.username_entry.get().strip()
-        password = self.password_entry.get()
-        session = self._get_or_create_session(username, password)
+        session = self._saved_session()
+        if not session:
+            return
 
         # Show modal progress
         progress_dialog = tk.Toplevel(self.root)
@@ -497,47 +546,20 @@ class AutomationApp:
         status_label = tk.Label(progress_dialog, text="Ders saatleri API'den alınıyor...")
         status_label.pack(expand=True, pady=10)
 
+        def on_finish(summary, error=False):
+            progress_dialog.destroy()
+            self.refresh_lesson_list()
+            if error:
+                messagebox.showerror("Program kaydedilemedi", summary)
+            else:
+                messagebox.showinfo("Ders programı", summary)
+
         def worker():
-            added_count = 0
-            schedule_dict = load_schedule()
-
-            for course_data in selected_courses:
-                prog_no = course_data['no']
-                schedules = session.get_course_schedule_safe(prog_no)
-
-                if schedules:
-                    for s in schedules:
-                        day = s['day']
-                        hour = s['start_time']
-                        # Avoid duplicates
-                        existing = schedule_dict.get(day, [])
-                        if any(l['hour'] == hour and l.get('desc') == course_data['name'] for l in existing):
-                            continue
-
-                        schedule_dict.setdefault(day, []).append({
-                            "hour": hour,
-                            "desc": course_data['name'],
-                            "program_no": prog_no
-                        })
-                        added_count += 1
-                else:
-                    # If schedule not found, add default slot or allow manual edit
-                    day = "Monday"
-                    schedule_dict.setdefault(day, []).append({
-                        "hour": "09:00",
-                        "desc": course_data['name'],
-                        "program_no": prog_no
-                    })
-                    added_count += 1
-
-            save_schedule(schedule_dict)
-
-            def on_finish():
-                progress_dialog.destroy()
-                self.refresh_lesson_list()
-                messagebox.showinfo("Başarılı", f"{added_count} ders saati başarıyla eklendi!")
-
-            self.ui_call(on_finish)
+            try:
+                self.ui_call(on_finish, import_schedules(session, selected_courses))
+            except Exception:
+                logger.exception("Could not import schedule")
+                self.ui_call(on_finish, "Ders programı alınamadı veya kaydedilemedi. Mevcut programı kontrol edin.", True)
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -594,127 +616,55 @@ class AutomationApp:
             )
             return
 
-        course_name, hour, program_no = lesson
-        logger.info(f"[MANUAL] Triggering join for: {course_name} ({hour}, program_no: {program_no})")
+        if not self._saved_session():
+            return
+        name, hour, number = lesson
+        entry = {"desc": name, "hour": hour, "program_no": number}
 
-        threading.Thread(
-            target=self.run_automation_flow,
-            args=(course_name, program_no, hour, True),
-            daemon=True
-        ).start()
+        def finish(result):
+            if result.status == "ALREADY":
+                if messagebox.askyesno("Tekrar aç", f"{name} için açma isteği gönderildi. Tekrar açılsın mı?"):
+                    threading.Thread(target=worker, args=(True,), daemon=True).start()
+            elif result.success:
+                self.show_info(name, result.message)
+            else:
+                self.show_warning(name, result.message)
 
-    def run_automation_flow(
-        self,
-        course_name: str,
-        program_no: Optional[str] = None,
-        hour: Optional[str] = None,
-        is_manual: bool = False
-    ) -> JoinResult:
-        """
-        Core join execution flow.
-        Acquires automation lock to prevent duplicate concurrent launches.
-        Returns JoinResult with status.
-        """
-        username = self.username_entry.get().strip()
-        password = self.password_entry.get()
-        webhook_url = load_webhook_url()
+        def worker(reopen=False):
+            result = self.scheduler.attempt(entry, datetime.datetime.now(), reopen=reopen)
+            self.ui_call(finish, result)
 
-        if not username or not password:
-            if is_manual:
-                self.show_warning("Uyarı", "Lütfen önce kullanıcı bilgilerinizi kaydedin!")
-            return JoinResult(success=False, status="AUTH_FAILED", message="Kullanıcı bilgileri eksik")
-
-        with self._automation_lock:
-            try:
-                session = self._get_or_create_session(username, password)
-
-                if not session.ensure_logged_in():
-                    if is_manual:
-                        self.show_error("Hata", "Giriş başarısız! Kullanıcı adı veya şifrenizi kontrol edin.")
-                        notify_auth_failed(webhook_url, course_name, hour)
-                    return JoinResult(success=False, status="AUTH_FAILED", message="Giriş başarısız")
-
-                # Extract Zoom link
-                zoom_url = session.get_zoom_link_safe(
-                    course_name=course_name,
-                    program_no=program_no
-                )
-
-                if not zoom_url:
-                    if is_manual:
-                        self.show_warning(
-                            "Uyarı",
-                            "Aktif ders bulunamadı veya Zoom linki henüz açılmadı.\n\n"
-                            "Hocanın toplantıyı başlattığından emin olun."
-                        )
-                        notify_no_link_found(webhook_url, course_name)
-                    # For automated scheduler retry: SILENT! Zero Discord spam!
-                    return JoinResult(success=False, status="LINK_NOT_FOUND", message="Link henüz açılmadı")
-
-                # Launch Zoom via protocol handler / browser
-                opened = open_zoom_link(zoom_url)
-                if opened:
-                    if hasattr(self, "scheduler") and self.scheduler:
-                        try:
-                            self.scheduler.record_joined_lesson({
-                                "desc": course_name,
-                                "program_no": program_no,
-                                "hour": hour or "",
-                            })
-                        except Exception as e:
-                            logger.warning(f"Could not record joined lesson in scheduler history: {e}")
-
-                    if is_manual:
-                        self.show_info(
-                            "Başarılı",
-                            f"Zoom açıldı!\n\nDers: {course_name}\nLütfen Zoom ekranını kontrol edin."
-                        )
-                    notify_lesson_joined(webhook_url, course_name, hour)
-                    return JoinResult(success=True, status="SUCCESS", message="Zoom açıldı")
-                else:
-                    if is_manual:
-                        self.show_error("Hata", "Zoom linki açılamadı. Zoom yüklü mü?")
-                    notify_lesson_failed(webhook_url, course_name, "Zoom açılamadı", hour)
-                    return JoinResult(success=False, status="ERROR", message="Zoom açılamadı")
-
-            except Exception as e:
-                logger.error(f"Automation execution failed: {e}", exc_info=True)
-                if is_manual:
-                    self.show_error("Hata", f"Otomasyon hatası:\n{e}")
-                notify_lesson_failed(webhook_url, course_name, str(e), hour)
-                return JoinResult(success=False, status="ERROR", message=str(e))
+        threading.Thread(target=worker, daemon=True).start()
 
     def _scheduler_join_callback(self, lesson: Dict) -> JoinResult:
-        """Invoked by background LessonScheduler."""
-        course_name = lesson.get("desc", "")
-        program_no = lesson.get("program_no")
-        hour = lesson.get("hour", "")
-        return self.run_automation_flow(
-            course_name=course_name,
-            program_no=program_no,
-            hour=hour,
-            is_manual=False
-        )
+        """Run on a worker with the saved session, never read Tk fields here."""
+        result = launch_lesson(self.session_manager, lesson, datetime.datetime.now())
+        self.ui_call(self._display_result, lesson["desc"], result.message)
+        if result.success:
+            try:
+                notify_launch_requested(self.webhook_url, lesson["desc"], lesson["hour"], result.message)
+            except Exception:
+                logger.warning("Could not queue launch notification")
+        return result
+
+    def _display_result(self, name: str, message: str) -> None:
+        self._last_launch = f"Son işlem · {name} · {message}"
+        self._update_status()
+
+    def _on_notify_error(self, course_name: str, hour: str, reason: str) -> None:
+        notify_lesson_failed(self.webhook_url, course_name, reason, hour)
 
     def _on_notify_waiting(self, course_name: str, hour: str) -> None:
-        webhook_url = load_webhook_url()
-        if webhook_url:
-            notify_waiting_for_link(webhook_url, course_name, hour)
+        notify_waiting_for_link(self.webhook_url, course_name, hour)
 
     def _on_notify_still_waiting(self, course_name: str, hour: str, minutes_elapsed: int) -> None:
-        webhook_url = load_webhook_url()
-        if webhook_url:
-            notify_still_waiting_for_link(webhook_url, course_name, hour, minutes_elapsed)
+        notify_still_waiting_for_link(self.webhook_url, course_name, hour, minutes_elapsed)
 
     def _on_notify_missed(self, course_name: str, hour: str, reason: str) -> None:
-        webhook_url = load_webhook_url()
-        if webhook_url:
-            notify_lesson_missed(webhook_url, course_name, hour, reason)
+        notify_lesson_missed(self.webhook_url, course_name, hour, reason)
 
     def _on_notify_auth_failed(self, course_name: str, hour: str) -> None:
-        webhook_url = load_webhook_url()
-        if webhook_url:
-            notify_auth_failed(webhook_url, course_name, hour)
+        notify_auth_failed(self.webhook_url, course_name, hour)
 
     def _on_auth_failed_alert(self) -> None:
         self.show_error(
@@ -726,6 +676,7 @@ class AutomationApp:
 
     def on_close(self) -> None:
         """Gracefully shuts down scheduler, cancels status timers, and closes UI."""
+        self._closing = True
         logger.info("Application closing...")
         if self._status_after_id:
             try:

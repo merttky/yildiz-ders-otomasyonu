@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import sys
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -12,7 +13,7 @@ from typing import Optional
 
 # ── App Info ─────────────────────────────────────────────────────────────────
 APP_NAME = "YILDIZ Ders Otomasyonu"
-APP_VERSION = "v2.0.0"
+APP_VERSION = "v2.1.0"
 
 # ── Paths ────────────────────────────────────────────────────────────────────
 BASE_DIR = Path(__file__).parent.absolute()
@@ -88,10 +89,10 @@ def setup_logging(
     for handler in list(root_logger.handlers):
         root_logger.removeHandler(handler)
 
-    formatter = logging.Formatter(fmt=LOG_FORMAT, datefmt=DATE_FORMAT)
+    formatter = RedactingFormatter(fmt=LOG_FORMAT, datefmt=DATE_FORMAT)
 
     # Rotating file handler (UTF-8, 5MB limit, 3 backups)
-    file_handler = RotatingFileHandler(
+    file_handler = _PrivateLogHandler(
         target_log_file,
         maxBytes=LOG_MAX_BYTES,
         backupCount=LOG_BACKUP_COUNT,
@@ -108,3 +109,32 @@ def setup_logging(
     root_logger.addHandler(console_handler)
 
     return logging.getLogger("ytu_automation")
+
+
+class RedactingFormatter(logging.Formatter):
+    """Redact the complete rendered record, including exception text."""
+    _patterns = (
+        (r"(?i)(/webhooks?/)[^\s'\"<>]+", r"\1[REDACTED]"),
+        (r"([?])[^\s'\"<>]+", r"\1[REDACTED]"),
+        (r"[\w.+%-]+@[\w.-]+", "[REDACTED]"),
+        (r"(?i)(\bbearer\s+)[^\s'\";,]+", r"\1[REDACTED]"),
+        (r"(?i)(\b[\w-]*(?:token|password|api[_-]?key|secret)['\"]?\s*[:=]\s*['\"]?)[^\s'\";,]+",
+         r"\1[REDACTED]"),
+    )
+
+    def format(self, record: logging.LogRecord) -> str:
+        text = super().format(record)
+        for pattern, replacement in self._patterns:
+            text = re.sub(pattern, replacement, text)
+        return text
+
+
+class _PrivateLogHandler(RotatingFileHandler):
+    def _open(self):
+        def private_opener(path, flags):
+            return os.open(path, flags, 0o600)
+
+        stream = open(self.baseFilename, self.mode, encoding=self.encoding, opener=private_opener)
+        if os.name == "posix":
+            os.fchmod(stream.fileno(), 0o600)
+        return stream

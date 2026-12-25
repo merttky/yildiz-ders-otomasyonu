@@ -1,50 +1,93 @@
+import json
 import os
+import shelve
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import credentials
 
 
 class TestCredentials(unittest.TestCase):
     def setUp(self):
-        self.temp_dir = tempfile.TemporaryDirectory()
-        self.test_creds_file = Path(self.temp_dir.name) / "credentials.json"
-        self.orig_creds_file = credentials.CREDENTIALS_FILE
-        credentials.CREDENTIALS_FILE = self.test_creds_file
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / "credentials.json"
+        self.legacy = self.path.with_name("user_info")
+        self.vault = {}
+        self.backend = Mock()
+        self.backend.set_password.side_effect = lambda s, u, p: self.vault.update({(s, u): p})
+        self.backend.get_password.side_effect = lambda s, u: self.vault.get((s, u))
+        self.backend.delete_password.side_effect = lambda s, u: self.vault.pop((s, u))
+        patches = patch.multiple(credentials, CREDENTIALS_FILE=self.path,
+                                 LEGACY_USER_FILE=self.legacy, KEYRING_AVAILABLE=True,
+                                 keyring=self.backend)
+        patches.start()
+        self.addCleanup(patches.stop)
 
-    def tearDown(self):
-        credentials.CREDENTIALS_FILE = self.orig_creds_file
-        self.temp_dir.cleanup()
-
-    def test_save_and_load_fallback(self):
-        # Test saving and loading without keyring (pure fallback mode)
+    def test_missing_keyring(self):
         with patch.object(credentials, "KEYRING_AVAILABLE", False):
-            # Notice intentional whitespace in password to verify it is NOT stripped
-            credentials.save_credentials(
-                username="  user@yildiz.edu.tr  ",
-                password=" secret password with spaces ",
-                webhook_url="https://discord.com/webhook/test"
-            )
+            self.assertIs(credentials.save_credentials("user", "secret"), False)
+            self.assertIs(credentials.save_webhook_url("secret-url"), False)
+            self.assertFalse(self.path.exists())
 
-            u, p, w = credentials.load_credentials()
-            # Username is stripped
-            self.assertEqual(u, "user@yildiz.edu.tr")
-            # Password preserves whitespace!
-            self.assertEqual(p, " secret password with spaces ")
-            self.assertEqual(w, "https://discord.com/webhook/test")
+    def test_locked_vault_preserves_record(self):
+        credentials.save_credentials("old", "original", "old-url")
+        before = self.path.read_bytes()
+        self.backend.set_password.side_effect = RuntimeError()
+        self.assertIs(credentials.save_credentials("new", "secret"), False)
+        self.assertIs(credentials.save_webhook_url("secret-url"), False)
+        self.assertEqual(before, self.path.read_bytes())
+        self.assertEqual(credentials.load_credentials(), ("old", "original", "old-url"))
 
-            # Check file permissions (0600 on POSIX)
-            if os.name != 'nt':
-                mode = oct(self.test_creds_file.stat().st_mode & 0o777)
-                self.assertEqual(mode, '0o600')
+    def test_legacy_json_wins_until_secure_save(self):
+        self.vault[credentials.SERVICE_NAME, "user"] = "stale"
+        self.path.write_text(json.dumps(dict(username="user", fallback_password="latest",
+                                             discord_webhook_url="old-url")))
+        self.assertEqual(credentials.load_credentials(), ("user", "latest", "old-url"))
+        self.assertIs(credentials.save_credentials(" user ", " secret "), True)
+        self.assertNotIn("fallback_password", self.path.read_text())
+        self.assertEqual(credentials.load_credentials(), ("user", " secret ", "old-url"))
+        self.assertIs(credentials.save_webhook_url(" new-url "), True)
+        self.assertNotIn("new-url", self.path.read_text())
+        self.assertNotIn("discord_webhook_url", json.loads(self.path.read_text()))
+        self.assertEqual(credentials.load_webhook_url(), "new-url")
+        if os.name != "nt":
+            self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
+        self.assertIs(credentials.save_webhook_url(""), True)
+        self.assertEqual(credentials.load_credentials(), ("user", " secret ", ""))
 
-    def test_save_webhook_url(self):
+    def test_shelve_retry_keeps_original_only(self):
+        with shelve.open(str(self.legacy)) as db:
+            db.update(username="user", password="secret", discord_webhook_url="hook")
+        originals = set(self.legacy.parent.iterdir())
         with patch.object(credentials, "KEYRING_AVAILABLE", False):
-            credentials.save_webhook_url("https://discord.com/api/test")
-            self.assertEqual(credentials.load_webhook_url(), "https://discord.com/api/test")
+            self.assertEqual(credentials.load_credentials(), ("user", "secret", "hook"))
+            self.assertEqual(set(self.legacy.parent.iterdir()), originals)
+        self.assertEqual(credentials.load_credentials(), ("user", "secret", "hook"))
+        self.assertEqual(set(self.legacy.parent.iterdir()), originals | {self.path})
+        self.assertNotIn("secret", self.path.read_text())
+        self.assertNotIn('"hook"', self.path.read_text())
+        credentials.clear_credentials()
+        self.assertEqual(credentials.load_credentials(), ("", "", ""))
+        self.assertFalse(self.vault)
 
+    def test_bad_metadata_is_preserved(self):
+        self.path.write_text("{")
+        self.assertIs(credentials.save_credentials("user", "secret"), False)
+        self.assertEqual(self.path.read_text(), "{")
+        self.assertFalse(self.vault)
 
-if __name__ == "__main__":
-    unittest.main()
+    def test_silent_backend_does_not_discard_legacy_secrets(self):
+        self.backend.set_password.side_effect = None
+        self.path.write_text('{"username":"user","fallback_password":"old","discord_webhook_url":"hook"}')
+        self.assertIs(credentials.save_credentials("user", "new"), False)
+        self.assertIs(credentials.save_webhook_url("new-hook"), False)
+        self.assertEqual(credentials.load_credentials(), ("user", "old", "hook"))
+
+    def test_webhook_edit_preserves_pending_shelf_login(self):
+        with shelve.open(str(self.legacy)) as db:
+            db.update(username="user", password="secret", discord_webhook_url="hook")
+        self.assertIs(credentials.save_webhook_url("new-hook"), True)
+        self.assertEqual(credentials.load_credentials(), ("user", "secret", "new-hook"))

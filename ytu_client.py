@@ -23,7 +23,6 @@ import threading
 import time
 from pathlib import Path
 from typing import Dict, List, Optional
-from urllib.parse import urljoin
 
 import requests
 from bs4 import BeautifulSoup
@@ -43,7 +42,7 @@ from config import (
     YTU_COCKPIT_URL,
     YTU_LOGIN_URL,
 )
-from turkish_utils import turkish_contains
+from turkish_utils import turkish_casefold
 
 # API endpoints
 YTU_ATTEND_URL = f"{YTU_BASE_URL}/ViewLessonProgramAsStudent/AttendLessonProgram"
@@ -88,14 +87,40 @@ def is_attendance_time_active(
     """
     start_dt = parse_ytu_datetime(start_str)
     end_dt = parse_ytu_datetime(end_str)
-    if not start_dt:
-        return True  # If unparseable, don't filter out
+    if not start_dt or not end_dt or end_dt <= start_dt:
+        return False
 
     check_dt = now or datetime.datetime.now()
     window_start = start_dt - datetime.timedelta(minutes=15)
-    window_end = (end_dt + datetime.timedelta(minutes=15)) if end_dt else (start_dt + datetime.timedelta(hours=2))
+    window_end = end_dt + datetime.timedelta(minutes=15)
 
     return window_start <= check_dt <= window_end
+
+
+def _has_login_form(html: str) -> bool:
+    return isinstance(html, str) and bool(re.search(
+        r"""(?:\bid\s*=\s*["']loginForm["']|\bname\s*=\s*["']Password["'])""",
+        html, re.IGNORECASE,
+    ))
+
+
+def _error_code(error: Exception) -> str:
+    if isinstance(error, (ValueError, KeyError, TypeError, AttributeError)):
+        return "PARSE_ERROR"
+    if isinstance(error, requests.HTTPError):
+        return "SERVER"
+    if isinstance(error, (requests.RequestException, ConnectionError, TimeoutError)):
+        return "NETWORK"
+    return "SERVER"
+
+
+def _response_html(response: requests.Response) -> str:
+    data = response.json()
+    if data.get("IsSuccess") is False:
+        raise YTUClientException("SERVER")
+    if not isinstance(data.get("Html"), str):
+        raise ValueError("Missing HTML")
+    return data["Html"]
 
 
 class YTUClient:
@@ -131,6 +156,7 @@ class YTUClient:
         self.session.mount('http://', adapter)
         self.session.verify = True
 
+        self.last_error = ""
         self.logged_in = False
         self.csrf_token: Optional[str] = None
         self._last_validated_time: float = 0.0
@@ -142,8 +168,19 @@ class YTUClient:
             if self.username != clean_user or self.password != password:
                 self.username = clean_user
                 self.password = password
-                self.logged_in = False
-                self._last_validated_time = 0.0
+                self.clear_session()
+                try:
+                    SESSION_FILE.unlink(missing_ok=True)
+                except OSError:
+                    logger.warning("Could not remove cached session")
+
+    def clear_session(self) -> None:
+        with self._lock:
+            self.logged_in = False
+            self.session.cookies.clear()
+            self.csrf_token = None
+            self._last_validated_time = 0.0
+            self.last_error = ""
 
     def login(self, username: Optional[str] = None, password: Optional[str] = None) -> bool:
         """
@@ -151,19 +188,16 @@ class YTUClient:
         Accurately verifies authentication without false positives.
         """
         with self._lock:
-            target_user = (username.strip() if username else self.username)
+            target_user = username.strip() if username is not None else self.username
             target_pwd = password if password is not None else self.password
 
+            self.update_credentials(target_user, target_pwd)
+            self.clear_session()
             if not target_user or not target_pwd:
-                logger.error("Login failed: Username or password missing")
+                self.last_error = "MISSING_CREDENTIALS"
                 return False
 
-            self.username = target_user
-            self.password = target_pwd
-
             try:
-                logger.info(f"Attempting login for: {self.username}")
-
                 login_payload = {
                     "Username": self.username,
                     "Password": self.password,
@@ -183,31 +217,36 @@ class YTUClient:
                     allow_redirects=True
                 )
 
+                if 400 <= response.status_code < 500:
+                    rejected = response.status_code == 401 and not response.history
+                    self.last_error = "AUTH_FAILED" if rejected else "LOGIN_UNCERTAIN"
+                    return False
                 response.raise_for_status()
 
                 # Step 1: Reject explicit failures in login response
                 if self._is_login_response_rejected(response):
+                    self.last_error = self.last_error or "LOGIN_UNCERTAIN"
                     logger.warning("✗ Login rejected by server (invalid credentials or login error)")
                     self.logged_in = False
                     return False
 
                 # Step 2: Ground-truth verification: probe Cockpit directly
                 # Verifies that server does NOT redirect to /Account/Login
-                if self._validate_session(force_network=True):
+                if self._validate_session(force_network=True, after_login=True):
                     self.logged_in = True
                     self._last_validated_time = time.time()
                     logger.info("✓ Login successful and cockpit access verified")
                     self._save_session()
                     return True
                 else:
+                    self.last_error = self.last_error or "LOGIN_UNCERTAIN"
                     logger.warning("✗ Login failed: Cockpit access redirected to login or unauthorized")
                     self.logged_in = False
                     return False
 
-            except requests.exceptions.RequestException as e:
-                logger.error(f"Login request failed: {e}")
-                self.logged_in = False
-                raise YTUClientException(f"Login failed: {e}")
+            except requests.exceptions.RequestException as error:
+                self.last_error = _error_code(error)
+                raise YTUClientException(self.last_error) from None
 
     def _is_login_response_rejected(self, response: requests.Response) -> bool:
         """
@@ -228,19 +267,27 @@ class YTUClient:
         try:
             json_response = response.json()
             if isinstance(json_response, dict):
-                # Explicit failure flags
-                if json_response.get('Success') is False or json_response.get('success') is False:
-                    logger.debug(f"Login JSON explicit failure: {json_response.get('Message')}")
-                    return True
-                if json_response.get('IsSuccess') is False or json_response.get('isSuccess') is False:
-                    logger.debug(f"Login JSON explicit failure: {json_response.get('Message')}")
+                flags = ("Success", "success", "IsSuccess", "isSuccess")
+                if any(json_response.get(key) is False for key in flags):
+                    message = turkish_casefold(str(json_response.get("Message") or json_response.get("message", "")))
+                    if re.search(
+                        r"invalid credentials|incorrect password|invalid username or password|"
+                        r"(?:hatalı|yanlış|geçersiz) (?:şifre|parola|kullanıcı adı)|"
+                        r"(?:şifre|parola|kullanıcı adı)(?:niz|nız)? (?:hatalı|yanlış|geçersiz)",
+                        message, re.IGNORECASE,
+                    ):
+                        self.last_error = "AUTH_FAILED"
+                    elif re.search(r"bakım|maintenance|temporarily unavailable", message):
+                        self.last_error = "SERVER"
+                    else:
+                        self.last_error = "LOGIN_UNCERTAIN"
                     return True
         except ValueError:
             pass
 
         # If response redirected to or is still at Login page with form, it failed
         if 'Account/Login' in response.url:
-            if 'id="loginForm"' in response.text or 'name="Password"' in response.text:
+            if _has_login_form(response.text):
                 return True
 
         return False
@@ -292,9 +339,8 @@ class YTUClient:
             except OSError:
                 pass
 
-            logger.debug(f"✓ Session saved for: {self.username}")
-        except Exception as e:
-            logger.warning(f"Failed to save session: {e}")
+        except Exception:
+            logger.warning("Could not save session")
 
     def load_session(self, username: Optional[str] = None) -> bool:
         """
@@ -318,13 +364,11 @@ class YTUClient:
                     session_data = json.load(f)
 
                 saved_user = session_data.get('username', '')
-                if target_user and saved_user and saved_user.lower() != target_user.lower():
-                    logger.info(f"Cached session belongs to '{saved_user}', current user is '{target_user}'. Discarding.")
+                if target_user and saved_user.lower() != target_user.lower():
                     return False
 
                 age = time.time() - session_data.get('timestamp', 0)
                 if age > SESSION_LIFETIME:
-                    logger.info(f"Session expired ({age:.0f}s)")
                     return False
 
                 # Restore cookies
@@ -338,17 +382,15 @@ class YTUClient:
                 if self._validate_session(force_network=True):
                     self.logged_in = True
                     self._last_validated_time = time.time()
-                    logger.info(f"✓ Loaded cached session for {saved_user or target_user} (age: {age:.0f}s)")
                     return True
 
                 logger.info("Cached session rejected by server validation")
                 return False
 
-            except Exception as e:
-                logger.warning(f"Failed to load session: {e}")
+            except Exception:
                 return False
 
-    def _validate_session(self, force_network: bool = False) -> bool:
+    def _validate_session(self, force_network: bool = False, after_login: bool = False) -> bool:
         """Check if current session is still valid."""
         with self._lock:
             now = time.time()
@@ -362,6 +404,15 @@ class YTUClient:
                     allow_redirects=False
                 )
 
+                if 400 <= response.status_code < 500 and after_login:
+                    self.last_error = "LOGIN_UNCERTAIN"
+                    return False
+                if response.status_code in (401, 403):
+                    return False
+                if response.status_code >= 400:
+                    self.last_error = "SERVER"
+                    return False
+
                 if response.status_code == 302:
                     location = response.headers.get('Location', '')
                     if 'Login' in location or 'Account' in location:
@@ -369,7 +420,7 @@ class YTUClient:
 
                 if response.status_code == 200:
                     # Double check if response body is the login page
-                    if 'id="loginForm"' in response.text or 'name="Password"' in response.text:
+                    if _has_login_form(response.text):
                         return False
                     self._last_validated_time = now
                     return True
@@ -377,7 +428,7 @@ class YTUClient:
                 return False
 
             except Exception as e:
-                logger.debug(f"Session validation network error: {e}")
+                self.last_error = _error_code(e)
                 return False
 
     def _check_and_raise_if_session_expired(self, response: requests.Response) -> None:
@@ -398,11 +449,11 @@ class YTUClient:
                 if isinstance(data, dict):
                     msg = str(data.get('Message', ''))
                     if 'yetki' in msg.lower() or 'oturum' in msg.lower() or 'login' in msg.lower():
-                        raise YTUSessionExpiredException(f"API message: {msg}")
+                        raise YTUSessionExpiredException("Session expired")
             except (ValueError, TypeError):
                 pass
         elif 'text/html' in content_type:
-            if 'name="Password"' in response.text and 'Account/Login' in response.text:
+            if _has_login_form(response.text):
                 raise YTUSessionExpiredException("HTML Login form returned instead of data")
 
     def _extract_csrf_token(self) -> None:
@@ -416,6 +467,7 @@ class YTUClient:
                 soup = BeautifulSoup(response.text, 'lxml')
                 token_input = soup.find('input', {'name': '__RequestVerificationToken'})
 
+                self.csrf_token = None
                 if token_input:
                     self.csrf_token = token_input.get('value')
                     logger.debug("✓ CSRF token extracted")
@@ -425,7 +477,7 @@ class YTUClient:
             except YTUSessionExpiredException:
                 raise
             except Exception as e:
-                logger.error(f"Failed to extract CSRF token: {e}")
+                self.last_error = _error_code(e)
 
     def _get_course_tab(self, debug: bool = False) -> Optional[str]:
         """Get the course tab HTML from cockpit (via POST request)."""
@@ -446,18 +498,12 @@ class YTUClient:
                 self._check_and_raise_if_session_expired(response)
                 response.raise_for_status()
 
-                data = response.json()
-                if not data.get('IsSuccess'):
-                    logger.warning(f"Course tab API returned error: {data.get('Message')}")
-                    return None
-
-                html = data.get('Html', '')
-                return html
+                return _response_html(response)
 
             except YTUSessionExpiredException:
                 raise
             except Exception as e:
-                logger.error(f"Failed to get course tab: {e}")
+                self.last_error = _error_code(e)
                 return None
 
     def _parse_course_cards(self, html: str) -> List[Dict]:
@@ -549,23 +595,23 @@ class YTUClient:
                 self._check_and_raise_if_session_expired(response)
                 response.raise_for_status()
 
-                data = response.json()
-                html = data.get('Html', '')
+                html = _response_html(response)
                 if not html:
                     return None
 
-                return self._find_attend_button_in_html(html, target_time=target_time)
+                return self._find_attend_button_in_html(html, target_time, lesson_program_no)
 
             except YTUSessionExpiredException:
                 raise
             except Exception as e:
-                logger.error(f"Failed to get attendance list for program {lesson_program_no}: {e}")
+                self.last_error = _error_code(e)
                 return None
 
     def _find_attend_button_in_html(
         self,
         html: str,
-        target_time: Optional[datetime.datetime] = None
+        target_time: Optional[datetime.datetime] = None,
+        program_no: Optional[str] = None,
     ) -> Optional[Dict]:
         """
         Finds 'Derse Katıl' button with onclick parameters.
@@ -602,29 +648,37 @@ class YTUClient:
                 })
 
         if not candidates:
+            if re.search(r"attendLessonProgram\s*\(", html, re.IGNORECASE):
+                self.last_error = "PARSE_ERROR"
             return None
 
-        # Filter and rank candidates by time window
-        now = target_time or datetime.datetime.now()
-        active_candidates = [
-            c for c in candidates
-            if is_attendance_time_active(c['StartTime'], c['EndTime'], now)
-        ]
+        now = datetime.datetime.now()
+        target = target_time or now
+        ranked = {}
+        malformed = False
+        for candidate in candidates:
+            if program_no is not None and candidate["LessonProgramNo"] != str(program_no):
+                continue
+            start = parse_ytu_datetime(candidate["StartTime"])
+            end = parse_ytu_datetime(candidate["EndTime"])
+            if not start or not end or end <= start:
+                malformed = True
+                continue
+            # The 15-minute buffer may also include the previous or next meeting.
+            if target_time is not None and not (start - datetime.timedelta(minutes=15) <= target < end):
+                continue
+            if is_attendance_time_active(candidate["StartTime"], candidate["EndTime"], now):
+                ranked[tuple(candidate.values())] = (abs(start - target), candidate)
 
-        if active_candidates:
-            # Pick the candidate closest to now
-            best = active_candidates[0]
-            logger.info(f"✓ Found active attendance slot: {best['StartTime']} - {best['EndTime']}")
-            return best
-
-        # If none strictly active, check if target_time wasn't specified and we only have 1 button
-        if len(candidates) == 1:
-            candidate = candidates[0]
-            logger.info(f"Single attendance button found ({candidate['StartTime']} - {candidate['EndTime']})")
-            return candidate
-
-        logger.debug(f"Found {len(candidates)} attendance buttons, but none active for current time")
-        return None
+        if not ranked:
+            if malformed:
+                self.last_error = "PARSE_ERROR"
+            return None
+        ordered = sorted(ranked.values(), key=lambda pair: pair[0])
+        if len(ordered) > 1 and ordered[0][0] == ordered[1][0]:
+            self.last_error = "AMBIGUOUS"
+            return None
+        return ordered[0][1]
 
     def _attend_lesson(self, params: Dict) -> Optional[str]:
         """Call AttendLessonProgram API to extract Zoom meeting URL."""
@@ -659,11 +713,10 @@ class YTUClient:
                 if response.status_code in (301, 302, 303, 307, 308):
                     location = response.headers.get('Location', '')
                     if 'zoom' in location.lower():
-                        logger.info(f"✓ Zoom link found in redirect: {location}")
                         return location
                     if 'Login' in location:
                         raise YTUSessionExpiredException("Attend API redirected to Login")
-                    logger.warning(f"Attend API returned non-Zoom redirect: {location}")
+                    self.last_error = "SERVER"
                     return None
 
                 self._check_and_raise_if_session_expired(response)
@@ -678,13 +731,14 @@ class YTUClient:
                         logger.info("✓ Attend API returned Zoom URL")
                         return zoom_url
 
-                logger.warning(f"Attend API response lacked join URL: {data.get('Message')}")
+                if "IsSuccess" not in data:
+                    self.last_error = "PARSE_ERROR"
                 return None
 
             except YTUSessionExpiredException:
                 raise
             except Exception as e:
-                logger.error(f"AttendLessonProgram failed: {e}")
+                self.last_error = _error_code(e)
                 return None
 
     def get_zoom_link(
@@ -703,51 +757,26 @@ class YTUClient:
                 raise YTUClientException("Not logged in - call login() first")
 
             logger.info("Searching for active lesson attendance...")
+            self.last_error = ""
             self._extract_csrf_token()
 
-            course_tab_html = self._get_course_tab(debug)
-            if not course_tab_html:
+            if self.last_error:
                 return None
-
-            all_programs = self._parse_course_cards(course_tab_html)
-            if not all_programs:
-                logger.warning("No lesson programs found in cockpit")
+            html = self._get_course_tab(debug)
+            if self.last_error:
                 return None
+            programs = self._parse_course_cards(html)
+            if program_no is not None and str(program_no).strip():
+                matches = [p for p in programs if str(p["no"]) == str(program_no).strip()]
+            else:
+                name = turkish_casefold(" ".join((course_name or "").split()))
+                matches = [p for p in programs if name and turkish_casefold(" ".join(p["name"].split())) == name]
 
-            # Filter targets
-            target_programs: List[Dict] = []
-            if program_no:
-                # Direct match by program number
-                clean_pno = str(program_no).strip()
-                target_programs = [p for p in all_programs if str(p['no']).strip() == clean_pno]
-                if not target_programs:
-                    logger.warning(f"Program No {clean_pno} not found among {len(all_programs)} courses")
-
-            if not target_programs and course_name:
-                # Turkish-aware matching
-                target_programs = [
-                    p for p in all_programs
-                    if turkish_contains(course_name, p['name'])
-                ]
-
-            # If no specific filter matched or specified, check all
-            if not target_programs and not course_name and not program_no:
-                target_programs = all_programs
-
-            if not target_programs:
-                logger.warning(f"No matching programs found for filter (course='{course_name}', no='{program_no}')")
+            if len(matches) != 1:
+                self.last_error = "AMBIGUOUS" if matches else "COURSE_NOT_FOUND"
                 return None
-
-            for lp in target_programs:
-                logger.info(f"Checking lesson program: {lp['name']} (No: {lp['no']})")
-                attendance = self._get_active_attendance(lp['no'], target_time=target_time, debug=debug)
-                if attendance:
-                    zoom_url = self._attend_lesson(attendance)
-                    if zoom_url:
-                        return zoom_url
-
-            logger.info("No active attendance slot found")
-            return None
+            attendance = self._get_active_attendance(matches[0]["no"], target_time=target_time, debug=debug)
+            return self._attend_lesson(attendance) if attendance else None
 
     def get_all_courses(self) -> List[Dict]:
         """Fetches all registered courses from Cockpit."""
@@ -755,7 +784,10 @@ class YTUClient:
             if not self.logged_in:
                 raise YTUClientException("Not logged in - call login() first")
 
+            self.last_error = ""
             self._extract_csrf_token()
+            if self.last_error:
+                return []
             html = self._get_course_tab()
             return self._parse_course_cards(html) if html else []
 
@@ -780,8 +812,7 @@ class YTUClient:
             self._check_and_raise_if_session_expired(response)
             response.raise_for_status()
 
-            data = response.json()
-            html = data.get('Html', '')
+            html = _response_html(response)
             return self._extract_schedule_from_attendance(html)
 
     def _extract_schedule_from_attendance(self, html: str) -> List[Dict]:
@@ -840,8 +871,7 @@ class YTUClient:
             except Exception:
                 pass
             finally:
-                self.logged_in = False
-                self.session.cookies.clear()
+                self.clear_session()
                 if SESSION_FILE.exists():
                     try:
                         SESSION_FILE.unlink()
@@ -866,123 +896,94 @@ class YTUSessionManager:
         self.username = username.strip() if username else ""
         self.password = password
         self.client = YTUClient(username=self.username, password=self.password)
-        self.auth_failed = False
-        self.consecutive_auth_failures = 0
-        self.auth_failure_reason = ""
+        self._try_cache = True
+        self.reset_auth_lockout()
 
     def update_credentials(self, username: str, password: str) -> None:
-        """Update credentials and reset lockout circuit breaker."""
         with self._lock:
-            clean_user = username.strip() if username else ""
-            if self.username != clean_user or self.password != password:
-                self.username = clean_user
-                self.password = password
-                self.auth_failed = False
-                self.consecutive_auth_failures = 0
-                self.auth_failure_reason = ""
+            clean_user = (username or "").strip()
+            if (clean_user, password) != (self.username, self.password):
                 self.client.update_credentials(clean_user, password)
+                self.username, self.password = clean_user, password
+                self._try_cache = False
+                self.reset_auth_lockout()
 
     def reset_auth_lockout(self) -> None:
-        """Manually resets the lockout circuit breaker."""
         with self._lock:
             self.auth_failed = False
             self.consecutive_auth_failures = 0
             self.auth_failure_reason = ""
+            self.last_error = ""
+            self._retry_at = 0.0
+            self._refresh_failures = 0
+            self._unconfirmed_logins = 0
+
+    def _login_failed(self, code: str) -> bool:
+        if code == "LOGIN_UNCERTAIN":
+            self._unconfirmed_logins += 1
+            if self._unconfirmed_logins >= MAX_RETRY_ATTEMPTS:
+                code = "LOGIN_UNCONFIRMED"
+        self.last_error = self.auth_failure_reason = code
+        self.consecutive_auth_failures += 1
+        self.auth_failed = code == "AUTH_FAILED"
+        failures = max(self.consecutive_auth_failures, self._refresh_failures)
+        delay = min(300, RETRY_DELAY * 2 ** min(failures - 1, 10))
+        self._retry_at = time.monotonic() + delay
+        return False
 
     def ensure_logged_in(self) -> bool:
-        """
-        Ensures a valid session is ready.
-        Stops after MAX_RETRY_ATTEMPTS failed logins with exponential backoff
-        to protect against university account lockout.
-        """
+        """Attempt at most one login per call. Never sleep while holding the lock."""
         with self._lock:
-            # 1. Circuit breaker check: do NOT beat the server if locked out
-            if self.auth_failed:
-                logger.warning(
-                    "Otomatik giriş engellendi: Hesap kilitlenmesini önlemek için "
-                    "denemeler durdurulmuş durumda. Lütfen bilgilerinizi kaydederek sıfırlayın."
-                )
+            if self.auth_failed or self.last_error == "LOGIN_UNCONFIRMED" or time.monotonic() < self._retry_at:
                 return False
 
-            # 2. Fast in-memory check
-            if self.client.logged_in and self.client._validate_session(force_network=False):
-                self.auth_failed = False
-                self.consecutive_auth_failures = 0
-                return True
+            self.client.last_error = ""
+            try:
+                valid = False
+                if self.client.logged_in:
+                    valid = self.client._validate_session(force_network=False)
+                elif self._try_cache:
+                    valid = self.client.load_session(self.username)
+                if self.client.last_error:
+                    return self._login_failed(self.client.last_error)
+                self._try_cache = False
+                if not valid:
+                    if not self.username or not self.password:
+                        return self._login_failed("MISSING_CREDENTIALS")
+                    if not self.client.login(self.username, self.password):
+                        return self._login_failed(self.client.last_error or "SERVER")
+            except Exception as error:
+                return self._login_failed(self.client.last_error or _error_code(error))
 
-            # 3. Disk cached session check
-            if self.client.load_session(self.username):
-                self.auth_failed = False
-                self.consecutive_auth_failures = 0
-                return True
-
-            # 4. Check credentials presence
-            if not self.username or not self.password:
-                logger.error("Cannot login: Credentials not set")
-                return False
-
-            # 5. Attempt login with exponential backoff up to MAX_RETRY_ATTEMPTS
-            max_attempts = max(1, MAX_RETRY_ATTEMPTS)
-            for attempt in range(1, max_attempts + 1):
-                try:
-                    logger.info(f"Giriş deneniyor (Deneme {attempt}/{max_attempts})...")
-                    if self.client.login(self.username, self.password):
-                        self.auth_failed = False
-                        self.consecutive_auth_failures = 0
-                        self.auth_failure_reason = ""
-                        return True
-                    else:
-                        self.consecutive_auth_failures += 1
-                        if attempt < max_attempts:
-                            backoff = RETRY_DELAY * (2 ** (attempt - 1))
-                            logger.warning(f"Giriş başarısız. {backoff}sn sonra tekrar denenecek...")
-                            time.sleep(backoff)
-                except Exception as e:
-                    logger.error(f"Giriş denemesi {attempt} hata verdi: {e}")
-                    self.consecutive_auth_failures += 1
-                    if attempt < max_attempts:
-                        time.sleep(RETRY_DELAY)
-
-            # Reached max attempts: trip circuit breaker to protect user account
-            self.auth_failed = True
-            self.auth_failure_reason = "Hatalı şifre veya oturum reddedildi"
-            logger.critical(
-                f"Giriş {self.consecutive_auth_failures} kez başarısız oldu! "
-                "Üniversite hesabınızın kilitlenmesini (account lockout) önlemek için "
-                "otomatik giriş denemeleri DURDURULDU."
-            )
-            return False
+            self._unconfirmed_logins = 0
+            self.last_error = self.auth_failure_reason = ""
+            self.consecutive_auth_failures = 0
+            self._retry_at = 0.0
+            return True
 
     def _execute_with_retry_on_expire(self, func, *args, **kwargs):
-        """Executes a client function, recovering if session expired with lockout protection."""
         with self._lock:
-            if not self.ensure_logged_in():
-                return None
-
-            try:
-                return func(*args, **kwargs)
-            except YTUSessionExpiredException:
-                logger.warning("Oturum süresi doldu. Otomatik yeniden giriş deneniyor...")
-                self.client.logged_in = False
-                if self.auth_failed:
+            for attempt in range(2):
+                if not self.ensure_logged_in():
                     return None
-
-                if self.client.login(self.username, self.password):
-                    logger.info("Yeniden giriş başarılı. İstek tekrarlanıyor...")
-                    try:
-                        return func(*args, **kwargs)
-                    except Exception as retry_err:
-                        logger.error(f"Yeniden giriş sonrası istek başarısız: {retry_err}")
+                try:
+                    result = func(*args, **kwargs)
+                    self.last_error = self.client.last_error
+                    self._refresh_failures = 0
+                    return result
+                except YTUSessionExpiredException:
+                    # A freshly verified session can still lack access to one resource.
+                    # Retain it so repeated API denials do not resubmit the password.
+                    if attempt or self._refresh_failures:
+                        self._refresh_failures += 1
+                        self._login_failed("SERVER")
                         return None
-                else:
-                    self.consecutive_auth_failures += 1
-                    if self.consecutive_auth_failures >= MAX_RETRY_ATTEMPTS:
-                        self.auth_failed = True
-                    logger.error("Otomatik yeniden giriş başarısız oldu.")
+                    self.client.clear_session()
+                    self._try_cache = False
+                    self._refresh_failures = 1
+                except Exception as error:
+                    self.last_error = _error_code(error)
                     return None
-            except Exception as e:
-                logger.error(f"İstemci işlemi sırasında hata: {e}")
-                return None
 
     def get_zoom_link_safe(
         self,

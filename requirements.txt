@@ -1,4 +1,4 @@
-# YILDIZ Ders Otomasyonu v2.0
+# YILDIZ Ders Otomasyonu v2.1.0
 # Requirements
 
 # ── Core Dependencies ────────────────────────────────────────────────────────

@@ -103,7 +103,7 @@ def validate_lesson_entry(lesson: dict) -> Optional[dict]:
 
     hour = str(lesson.get("hour", "")).strip()
     if not validate_hour(hour):
-        logger.warning(f"Skipping lesson with invalid hour format: {lesson}")
+        logger.warning("Skipping lesson with invalid hour format")
         return None
 
     desc = str(lesson.get("desc", "")).strip()
@@ -137,7 +137,7 @@ def sort_schedule(schedule: Dict[str, List[dict]]) -> Dict[str, List[dict]]:
     return sorted_schedule
 
 
-def load_schedule(file_path: Optional[Path] = None) -> Dict[str, List[dict]]:
+def load_schedule(file_path: Optional[Path] = None, *, strict: bool = False) -> Dict[str, List[dict]]:
     """
     Loads schedule from JSON file with corruption resilience.
     If file is corrupted, creates a backup and returns an empty schedule.
@@ -151,21 +151,27 @@ def load_schedule(file_path: Optional[Path] = None) -> Dict[str, List[dict]]:
             raw_data = json.load(f)
     except (json.JSONDecodeError, UnicodeDecodeError) as e:
         logger.error(f"Failed to parse schedule file {target_path}: {e}")
+        if strict:
+            raise
         # Create a backup of corrupt file to avoid data loss
-        backup_path = target_path.with_suffix(
-            f".corrupt.{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
-        )
         try:
+            backup_path = target_path.with_suffix(f".corrupt.{target_path.stat().st_mtime_ns}.json")
+            if backup_path.exists():
+                return {}
             shutil.copy2(target_path, backup_path)
             logger.warning(f"Corrupt schedule backed up to: {backup_path}")
         except Exception as copy_err:
             logger.error(f"Failed to backup corrupt schedule: {copy_err}")
         return {}
     except Exception as e:
+        if strict:
+            raise
         logger.error(f"Unexpected error loading schedule {target_path}: {e}")
         return {}
 
     if not isinstance(raw_data, dict):
+        if strict:
+            raise ValueError("Invalid schedule")
         logger.warning(f"Schedule root is not a dictionary: {type(raw_data)}")
         return {}
 
@@ -174,15 +180,21 @@ def load_schedule(file_path: Optional[Path] = None) -> Dict[str, List[dict]]:
     for day_raw, lesson_list in raw_data.items():
         canonical_day = get_canonical_day(str(day_raw))
         if not canonical_day:
+            if strict:
+                raise ValueError("Invalid schedule day")
             logger.warning(f"Unrecognized day in schedule: {day_raw}")
             continue
 
         if not isinstance(lesson_list, list):
+            if strict:
+                raise ValueError("Invalid schedule entries")
             continue
 
         valid_lessons = []
         for item in lesson_list:
             validated = validate_lesson_entry(item)
+            if strict and not validated:
+                raise ValueError("Invalid lesson")
             if validated:
                 valid_lessons.append(validated)
 
@@ -225,7 +237,7 @@ def save_schedule(
 
         # Set permissions (read/write for owner)
         try:
-            os.chmod(target_path, 0o644)
+            os.chmod(target_path, 0o600)
         except OSError:
             pass
 
@@ -266,7 +278,7 @@ def add_lesson(
     # Check for duplicate
     for existing in day_lessons:
         if existing.get("hour") == hour_clean and existing.get("desc") == desc.strip():
-            logger.info(f"Lesson already exists: {canonical_day} {hour_clean} - {desc}")
+            logger.info("Lesson already exists")
             return False
 
     new_lesson = {

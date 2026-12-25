@@ -4,6 +4,8 @@ credentials.json
 .ytu_session*
 join_history.json
 *.log
+*.log.*
+schedule.corrupt.*.json
 *.db
 __pycache__/
 *.pyc

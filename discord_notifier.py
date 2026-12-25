@@ -80,11 +80,8 @@ def _send_notification_sync(
             logger.warning(f"Discord notification returned status: {response.status_code}")
             return False
 
-    except requests.exceptions.RequestException as e:
-        logger.warning(f"Discord notification request error: {e}")
-        return False
-    except Exception as e:
-        logger.warning(f"Unexpected Discord notification error: {e}")
+    except Exception as error:
+        logger.warning("Discord notification failed (%s)", type(error).__name__)
         return False
 
 
@@ -128,13 +125,13 @@ def send_notification(
         )
 
 
-def notify_lesson_joined(webhook_url: str, course_name: str, hour: Optional[str] = None) -> bool:
-    """Notify when successfully joined a lesson."""
+def notify_launch_requested(webhook_url: str, course_name: str, hour: str, message: str) -> bool:
+    """Only report the launch request, never assert attendance."""
     return send_notification(
         webhook_url=webhook_url,
-        title="Derse Katılım Başarılı",
-        message="Zoom uygulaması açıldı!",
-        color=COLOR_SUCCESS,
+        title="Ders bağlantısı açma isteği gönderildi",
+        message=message,
+        color=COLOR_INFO,
         course_name=course_name,
         hour=hour
     )
@@ -144,8 +141,8 @@ def notify_lesson_failed(webhook_url: str, course_name: str, error: str, hour: O
     """Notify when failed to join a lesson."""
     return send_notification(
         webhook_url=webhook_url,
-        title="Derse Katılım Başarısız",
-        message=f"Hata: {error}",
+        title="Ders bağlantısını kontrol edin",
+        message=error,
         color=COLOR_ERROR,
         course_name=course_name,
         hour=hour
@@ -190,8 +187,8 @@ def notify_lesson_missed(
     """Notify when catch-up window closes without finding an active meeting."""
     return send_notification(
         webhook_url=webhook_url,
-        title="Ders Kaçırıldı / Açılmadı",
-        message=f"{reason}. Takip penceresi sona erdi.",
+        title="Otomatik takip sona erdi",
+        message=reason,
         color=COLOR_ERROR,
         course_name=course_name,
         hour=hour

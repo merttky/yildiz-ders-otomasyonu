@@ -37,25 +37,12 @@ logger = logging.getLogger(__name__)
 class JoinResult:
     """Result of an automated join attempt."""
     success: bool
-    status: str = "LINK_NOT_FOUND"  # SUCCESS, LINK_NOT_FOUND, AUTH_FAILED, ERROR
+    status: str = "LINK_NOT_FOUND"
     message: str = ""
 
 
 class LessonScheduler:
-    """
-    Automated background scheduler for attending lectures on time.
-
-    Key Features:
-    - Date-keyed deduplication prevents weekly lockouts when app runs multi-week.
-    - Anti-Spam Notifications: Per-state notifications instead of per-retry notifications:
-        1. "Ders Saati Geldi / Link Bekleniyor" (sent once at window start)
-        2. "Ders Linki Hâlâ Bekleniyor" (sent once if 15 mins passed after class start)
-        3. "Derse Katılım Başarılı" (sent once when Zoom launched)
-        4. "Ders Kaçırıldı" (sent once when tracking window closes without success)
-        5. "Giriş Başarısız" (sent once on auth failure, circuit-breaker tripped)
-    - Anti-Account-Lockout: If authentication fails, trips circuit breaker and
-      halts repeated login attempts to protect university Active Directory/SSO account.
-    """
+    """Schedule launch requests and share a single launch guard with manual actions."""
 
     def __init__(
         self,
@@ -72,7 +59,12 @@ class LessonScheduler:
         join_after_sec: int = SCHEDULER_JOIN_AFTER,
         retry_interval_sec: int = SCHEDULER_RETRY_INTERVAL,
         still_waiting_sec: int = 15 * 60,
+        today: Callable[[], datetime.date] = datetime.date.today,
+        auth_blocked: Callable[[], bool] = lambda: False,
+        notify_error_callback: Optional[Callable[[str, str, str], None]] = None,
     ):
+        self.auth_blocked = auth_blocked
+        self.notify_error_callback = notify_error_callback
         self.join_callback = join_callback
         self.notify_waiting_callback = notify_waiting_callback
         self.notify_still_waiting_callback = notify_still_waiting_callback
@@ -94,6 +86,7 @@ class LessonScheduler:
 
         # State tracking sets (date-scoped keys)
         # Load persistent join history across app restarts
+        self.uncertain_keys: Set[str] = set()
         self.joined_keys: Set[str] = self._load_history()
         self.notified_waiting_keys: Set[str] = set()
         self.notified_still_waiting_keys: Set[str] = set()
@@ -101,11 +94,12 @@ class LessonScheduler:
         self.notified_auth_failed_keys: Set[str] = set()
 
         self.last_attempt_timestamps: Dict[str, float] = {}
-        self.auth_lockout_active: bool = False
-        self._is_joining: bool = False
+        self._attempt_lock = threading.Lock()
+        self._last_errors: Dict[str, str] = {}
+        self._launch_failures: Dict[str, int] = {}
 
         # Prune keys older than 7 days on startup
-        self.prune_old_keys(datetime.date.today())
+        self.prune_old_keys(today())
 
     def _load_history(self) -> Set[str]:
         """Loads persistently stored joined lesson keys from history_file."""
@@ -117,6 +111,7 @@ class LessonScheduler:
                 data = json.load(f)
             if isinstance(data, dict):
                 keys = data.get("joined_keys", [])
+                self.uncertain_keys = {k for k in data.get("uncertain_keys", []) if isinstance(k, str)}
             elif isinstance(data, list):
                 keys = data
             else:
@@ -139,7 +134,8 @@ class LessonScheduler:
         try:
             self.history_file.parent.mkdir(parents=True, exist_ok=True)
             payload = {
-                "joined_keys": sorted(list(self.joined_keys)),
+                "joined_keys": sorted(self.joined_keys),
+                "uncertain_keys": sorted(self.uncertain_keys),
                 "updated_at": datetime.datetime.now().isoformat()
             }
 
@@ -187,9 +183,10 @@ class LessonScheduler:
         day = get_current_day(dt)
         lesson_key = self.build_lesson_key(date_str, day, lesson)
         with self._lock:
+            self.uncertain_keys.discard(lesson_key)
             self.joined_keys.add(lesson_key)
             self._save_history()
-        logger.info(f"[SCHEDULER] Recorded joined lesson: {lesson_key}")
+        logger.info("Recorded Zoom launch request")
         return lesson_key
 
     def build_lesson_key(self, date_str: str, day: str, lesson: Dict) -> str:
@@ -201,13 +198,6 @@ class LessonScheduler:
         prog_or_desc = lesson.get("program_no") or lesson.get("desc", "")
         return f"{date_str}:{day}:{hour}:{prog_or_desc}"
 
-    def reset_auth_lockout(self) -> None:
-        """Resets the circuit breaker when user updates credentials."""
-        with self._lock:
-            self.auth_lockout_active = False
-            self.notified_auth_failed_keys.clear()
-            logger.info("Scheduler auth circuit breaker reset.")
-
     def prune_old_keys(self, current_date: datetime.date) -> None:
         """Removes keys older than 7 days from in-memory sets and persists updated history."""
         with self._lock:
@@ -217,7 +207,8 @@ class LessonScheduler:
             def filter_set(s: Set[str]) -> Set[str]:
                 return {k for k in s if k.split(":")[0] >= cutoff_str}
 
-            prev_joined_count = len(self.joined_keys)
+            previous_count = len(self.joined_keys) + len(self.uncertain_keys)
+            self.uncertain_keys = filter_set(self.uncertain_keys)
             self.joined_keys = filter_set(self.joined_keys)
             self.notified_waiting_keys = filter_set(self.notified_waiting_keys)
             self.notified_still_waiting_keys = filter_set(self.notified_still_waiting_keys)
@@ -229,7 +220,12 @@ class LessonScheduler:
                 if k.split(":")[0] >= cutoff_str
             }
 
-            if len(self.joined_keys) != prev_joined_count:
+            for mapping in (self._last_errors, self._launch_failures):
+                for key in list(mapping):
+                    if key.split(":")[0] < cutoff_str:
+                        del mapping[key]
+
+            if len(self.joined_keys) + len(self.uncertain_keys) != previous_count:
                 self._save_history()
 
     def is_lesson_in_window(
@@ -252,150 +248,92 @@ class LessonScheduler:
         in_window = (-self.join_before_sec <= diff_seconds <= self.join_after_sec)
         return in_window, diff_seconds
 
+    def attempt(self, lesson: Dict, now: datetime.datetime, reopen: bool = False) -> JoinResult:
+        """Check and record under one guard. Never queue a second launch behind the first."""
+        if not self._attempt_lock.acquire(blocking=False):
+            return JoinResult(False, "BUSY", "Başka bir ders açılıyor.")
+        try:
+            key = self.build_lesson_key(now.date().isoformat(), get_current_day(now), lesson)
+            if not reopen and (key in self.joined_keys or key in self.uncertain_keys):
+                return JoinResult(False, "ALREADY", "Bu ders için daha önce açma isteği gönderildi.")
+            result = self.join_callback(lesson)
+            if isinstance(result, bool):
+                result = JoinResult(result, "SUCCESS" if result else "LINK_NOT_FOUND")
+            if result.success:
+                self.record_joined_lesson(lesson, now)
+            elif result.status == "UNKNOWN":
+                with self._lock:
+                    self.uncertain_keys.add(key)
+                    self._save_history()
+            return result
+        except Exception:
+            logger.exception("Lesson launch failed")
+            return JoinResult(False, "ERROR", "Ders açılırken beklenmeyen bir hata oluştu.")
+        finally:
+            self._attempt_lock.release()
+
+    @staticmethod
+    def _notify(callback, *args):
+        if callback:
+            try:
+                callback(*args)
+            except Exception:
+                logger.warning("Notification failed")
+
     def check_and_trigger(self, now: Optional[datetime.datetime] = None) -> List[Dict]:
-        """
-        Core evaluation method.
-        Evaluates today's schedule, handles anti-spam state transitions,
-        and triggers join attempts with account lockout protection.
-        """
-        current_dt = now or datetime.datetime.now()
-        current_date_str = current_dt.strftime("%Y-%m-%d")
-        current_day = get_current_day(current_dt)
-
-        self.prune_old_keys(current_dt.date())
-
-        schedule = load_schedule(self.schedule_file)
-        today_lessons = schedule.get(current_day, [])
-
-        triggered_lessons = []
-
-        for lesson in today_lessons:
-            hour = lesson.get("hour", "")
-            course_name = lesson.get("desc", "")
-            in_window, diff = self.is_lesson_in_window(hour, current_dt)
-            lesson_key = self.build_lesson_key(current_date_str, current_day, lesson)
-
-            # Check if lesson has already been successfully joined
-            if lesson_key in self.joined_keys:
+        current = now or datetime.datetime.now()
+        day = get_current_day(current)
+        self.prune_old_keys(current.date())
+        triggered = []
+        for lesson in load_schedule(self.schedule_file).get(day, []):
+            hour, name = lesson["hour"], lesson.get("desc", "")
+            key = self.build_lesson_key(current.date().isoformat(), day, lesson)
+            if key in self.joined_keys or key in self.uncertain_keys:
                 continue
 
-            # ── STATE 1: Lesson in window ─────────────────────────────────────
-            if in_window:
-                # 1a. Notify "Link Bekleniyor" ONCE at window start
-                if lesson_key not in self.notified_waiting_keys:
-                    self.notified_waiting_keys.add(lesson_key)
-                    if self.notify_waiting_callback:
-                        try:
-                            self.notify_waiting_callback(course_name, hour)
-                        except Exception as e:
-                            logger.warning(f"notify_waiting_callback error: {e}")
+            in_window, diff = self.is_lesson_in_window(hour, current)
+            if not in_window:
+                if (diff > self.join_after_sec and key in self.last_attempt_timestamps
+                        and key not in self.notified_missed_keys):
+                    self.notified_missed_keys.add(key)
+                    reason = self._last_errors.get(key) or "Takip süresinde Zoom başlatılamadı."
+                    self._notify(self.notify_missed_callback, name, hour, reason)
+                continue
 
-                # 1b. Notify "Hâlâ Bekleniyor" ONCE if 15+ minutes past class start
-                if diff >= self.still_waiting_sec and lesson_key not in self.notified_still_waiting_keys:
-                    self.notified_still_waiting_keys.add(lesson_key)
-                    if self.notify_still_waiting_callback:
-                        try:
-                            minutes_elapsed = int(self.still_waiting_sec // 60)
-                            self.notify_still_waiting_callback(course_name, hour, minutes_elapsed)
-                        except Exception as e:
-                            logger.warning(f"notify_still_waiting_callback error: {e}")
+            if self.auth_blocked() or self._launch_failures.get(key, 0) >= 3:
+                continue
+            timestamp = time.monotonic()
+            previous = self.last_attempt_timestamps.get(key)
+            if previous is not None and timestamp - previous < self.retry_interval_sec:
+                continue
 
-                # 1c. Account Lockout Protection Check
-                # If authentication previously failed, do NOT attempt network logins
-                if self.auth_lockout_active:
-                    continue
-
-                # 1d. Check retry throttle
-                now_ts = time.time()
-                last_attempt = self.last_attempt_timestamps.get(lesson_key, 0.0)
-                if (now_ts - last_attempt) < self.retry_interval_sec:
-                    continue
-
-                # 1e. Execute join attempt
-                self.last_attempt_timestamps[lesson_key] = now_ts
-                logger.info(
-                    f"[SCHEDULER] Join attempt for: {lesson_key} "
-                    f"({course_name} at {hour}, offset: {diff:+.0f}s)"
-                )
-
-                with self._lock:
-                    if self._is_joining:
-                        logger.debug("Another join is already running; skipping")
-                        continue
-                    self._is_joining = True
-
-                try:
-                    raw_res = self.join_callback(lesson)
-                    if isinstance(raw_res, bool):
-                        res = JoinResult(
-                            success=raw_res,
-                            status="SUCCESS" if raw_res else "LINK_NOT_FOUND"
-                        )
-                    else:
-                        res = raw_res
-
-                    # Handle outcomes
-                    if res.success or res.status == "SUCCESS":
-                        with self._lock:
-                            self.joined_keys.add(lesson_key)
-                            self._save_history()
-                        logger.info(f"[SCHEDULER] ✓ Successfully joined lesson: {lesson_key}")
-                        triggered_lessons.append(lesson)
-
-                    elif res.status == "AUTH_FAILED":
-                        # Authentication failed: Trip circuit breaker!
-                        self.auth_lockout_active = True
-                        logger.critical(
-                            f"[SCHEDULER] Authentication failed for {lesson_key}. "
-                            "Halting automated retries to prevent university account lockout!"
-                        )
-                        if lesson_key not in self.notified_auth_failed_keys:
-                            self.notified_auth_failed_keys.add(lesson_key)
-                            if self.notify_auth_failed_callback:
-                                try:
-                                    self.notify_auth_failed_callback(course_name, hour)
-                                except Exception as e:
-                                    logger.warning(f"notify_auth_failed_callback error: {e}")
-                            if self.on_auth_failed_alert:
-                                try:
-                                    self.on_auth_failed_alert()
-                                except Exception as e:
-                                    logger.warning(f"on_auth_failed_alert error: {e}")
-
-                    elif res.status == "LINK_NOT_FOUND":
-                        # Normal waiting state: Silent retry! No spam!
-                        logger.debug(
-                            f"[SCHEDULER] Link not ready yet for {lesson_key}. "
-                            f"Will retry silently in {self.retry_interval_sec}s."
-                        )
-
-                except Exception as err:
-                    logger.error(f"[SCHEDULER] Join callback exception for {lesson_key}: {err}")
-                finally:
-                    with self._lock:
-                        self._is_joining = False
-
-            # ── STATE 2: Window has expired ───────────────────────────────────
-            elif diff > self.join_after_sec:
-                # If we previously waited for this lesson, never joined it, and haven't notified missed yet:
-                if (
-                    lesson_key in self.notified_waiting_keys
-                    and lesson_key not in self.joined_keys
-                    and lesson_key not in self.notified_missed_keys
-                ):
-                    self.notified_missed_keys.add(lesson_key)
-                    logger.warning(f"[SCHEDULER] Tracking window expired for {lesson_key} without join.")
-                    if self.notify_missed_callback:
-                        try:
-                            self.notify_missed_callback(
-                                course_name,
-                                hour,
-                                "Ders süresi aşıldı, toplantı linki açılmadı"
-                            )
-                        except Exception as e:
-                            logger.warning(f"notify_missed_callback error: {e}")
-
-        return triggered_lessons
+            result = self.attempt(lesson, current)
+            if result.status in ("ALREADY", "BUSY"):
+                continue
+            self.last_attempt_timestamps[key] = timestamp
+            if result.success:
+                triggered.append(lesson)
+            elif result.status == "AUTH_FAILED":
+                if key not in self.notified_auth_failed_keys:
+                    self.notified_auth_failed_keys.add(key)
+                    self._notify(self.notify_auth_failed_callback, name, hour)
+                    self._notify(self.on_auth_failed_alert)
+                self._last_errors[key] = result.message
+            elif result.status == "LINK_NOT_FOUND":
+                self._last_errors.pop(key, None)
+                if key not in self.notified_waiting_keys:
+                    self.notified_waiting_keys.add(key)
+                    self._notify(self.notify_waiting_callback, name, hour)
+                if diff >= self.still_waiting_sec and key not in self.notified_still_waiting_keys:
+                    self.notified_still_waiting_keys.add(key)
+                    self._notify(self.notify_still_waiting_callback, name, hour, int(diff // 60))
+            else:
+                if result.status == "LAUNCH_FAILED":
+                    self._launch_failures[key] = self._launch_failures.get(key, 0) + 1
+                if self._last_errors.get(key) != result.message:
+                    self._notify(self.notify_error_callback, name, hour, result.message)
+                self._last_errors[key] = result.message
+        return triggered
 
     def _run_loop(self) -> None:
         """Background thread execution loop."""
