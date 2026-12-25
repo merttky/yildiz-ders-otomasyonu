@@ -115,6 +115,25 @@ def set_enabled(widget: ctk.CTkButton, enabled: bool) -> None:
                      fg_color=LINE if filled and not enabled else widget.enabled_color)
 
 
+# Title bar plus taskbar or Dock; Tk only reports the full screen height.
+SCREEN_MARGIN = 90
+
+
+def keep_inside(position: int, size: int, screen: int, margin: int) -> int:
+    """Move a window up or left so that its end, where the buttons are, stays visible."""
+    return max(0, min(position, screen - size - margin))
+
+
+def place_main_window(root: ctk.CTk, width: int, height: int) -> None:
+    """Open centered, and shorter than planned on small screens."""
+    scale = root._get_window_scaling()
+    screen_width, screen_height = root.winfo_screenwidth(), root.winfo_screenheight()
+    height = min(height, int((screen_height - SCREEN_MARGIN) / scale))
+    x = max(0, int((screen_width - width * scale) / 2))
+    y = keep_inside(int((screen_height - height * scale) / 3), int(height * scale), screen_height, SCREEN_MARGIN)
+    root.geometry(f"{width}x{height}+{x}+{y}")
+
+
 def dialog(parent, title: str, *, width: int = 0, height: int = 0) -> ctk.CTkToplevel:
     """Create a modal window over the parent. A fixed size makes it resizable."""
     window = ctk.CTkToplevel(parent)
@@ -134,7 +153,9 @@ def dialog(parent, title: str, *, width: int = 0, height: int = 0) -> ctk.CTkTop
         window.update_idletasks()
         x = parent.winfo_rootx() + (parent.winfo_width() - window.winfo_width()) // 2
         y = parent.winfo_rooty() + max(0, (parent.winfo_height() - window.winfo_height()) // 3)
-        tk.Toplevel.geometry(window, f"+{max(0, x)}+{max(0, y)}")
+        x = keep_inside(x, window.winfo_width(), window.winfo_screenwidth(), 10)
+        y = keep_inside(y, window.winfo_height(), window.winfo_screenheight(), SCREEN_MARGIN)
+        tk.Toplevel.geometry(window, f"+{x}+{y}")
         window.lift()
 
     window.after(10, place)

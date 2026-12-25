@@ -112,8 +112,8 @@ class AutomationApp:
     def __init__(self, root: ctk.CTk):
         self.root = root
         self.root.title(f"{APP_NAME} {APP_VERSION}")
-        self.root.geometry("760x640")
         self.root.minsize(620, 500)
+        ui.place_main_window(root, 760, 640)
 
         # Thread-safe session manager
         self.session_manager: Optional[YTUSessionManager] = None

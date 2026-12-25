@@ -98,6 +98,11 @@ class AppTests(unittest.TestCase):
         self.app.handle_manual_join()
         self.app._open_lesson.assert_called_once_with(*pairs[0])
 
+    def test_dialog_buttons_stay_on_small_screens(self):
+        self.assertEqual(ui_theme.keep_inside(256, 600, 768, 90), 78)
+        self.assertEqual(ui_theme.keep_inside(100, 300, 1080, 90), 100)
+        self.assertEqual(ui_theme.keep_inside(100, 900, 768, 90), 0)
+
     def test_touchpad_distance_keeps_its_sign(self):
         for x, y in ((0, 5), (3, -7), (-2, 12), (-1, -1)):
             self.assertEqual(ui_theme.touchpad_dy(((x & 0xFFFF) << 16) | (y & 0xFFFF)), y)
