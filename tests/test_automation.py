@@ -82,26 +82,57 @@ class TestAutomation(unittest.TestCase):
         self.assertFalse(engine.check_and_trigger(self.now))
         launch.assert_called_once()
 
+    def account_app(self, manager, code):
+        app = main.AutomationApp.__new__(main.AutomationApp)
+        app.session_manager = self.session
+        app.username_entry = Mock(**{"get.return_value": "user"})
+        app.password_entry = Mock(**{"get.return_value": "secret"})
+        for name in ("show_info", "show_warning", "show_error", "_update_status", "open_course_selector"):
+            setattr(app, name, Mock())
+        app._saving = False
+        app.ui_call = lambda func, *args: func(*args)
+        manager.return_value.ensure_logged_in.return_value = not code
+        manager.return_value.last_error = code
+        with patch("main.threading.Thread", side_effect=lambda target, daemon: Mock(start=target)):
+            app.save_user_credentials()
+        self.assertFalse(app._saving)
+        manager.assert_called_once_with("user", "secret", use_cache=False)
+        return app
+
     @patch("main.save_credentials", return_value=False)
     @patch("main.YTUSessionManager")
     def test_vault_failure_is_announced_and_session_is_available(self, manager, save):
-        app = main.AutomationApp.__new__(main.AutomationApp)
-        app.session_manager = None
-        app.username_entry = Mock()
-        app.username_entry.get.return_value = "user"
-        app.password_entry = Mock()
-        app.password_entry.get.return_value = "secret"
-        app.show_info = Mock()
-        app.show_warning = Mock()
-        app._update_status = Mock()
-        app._saving = False
-        app.ui_call = lambda func, *args: func(*args)
-        with patch('main.threading.Thread') as thread:
-            app.save_user_credentials()
-            save.assert_not_called()
-            thread.call_args.kwargs["target"]()
-        self.assertFalse(app._saving)
+        app = self.account_app(manager, "")
         app.show_info.assert_not_called()
+        app.show_warning.assert_called_once()
+        self.assertIs(app.session_manager, manager.return_value)
+
+    @patch("main.save_credentials", return_value=True)
+    @patch("main.YTUSessionManager")
+    def test_rejected_login_keeps_the_working_account(self, manager, save):
+        app = self.account_app(manager, "AUTH_FAILED")
+        save.assert_not_called()
+        app.show_error.assert_called_once()
+        self.assertIs(app.session_manager, self.session)
+
+    @patch("main.messagebox.askyesno")
+    @patch("main.save_credentials", return_value=True)
+    @patch("main.YTUSessionManager")
+    def test_unconfirmed_login_is_saved_only_on_request(self, manager, save, ask):
+        ask.return_value = False
+        self.assertIs(self.account_app(manager, "LOGIN_UNCERTAIN").session_manager, self.session)
+        save.assert_not_called()
+        manager.reset_mock()
+        ask.return_value = True
+        self.assertIs(self.account_app(manager, "LOGIN_UNCERTAIN").session_manager, manager.return_value)
+
+    @patch("main.save_credentials", return_value=True)
+    @patch("main.YTUSessionManager")
+    def test_first_login_continues_with_courses_but_offline_is_only_saved(self, manager, save):
+        self.account_app(manager, "").open_course_selector.assert_called_once()
+        manager.reset_mock()
+        app = self.account_app(manager, "NETWORK")
+        app.open_course_selector.assert_not_called()
         app.show_warning.assert_called_once()
         self.assertIs(app.session_manager, manager.return_value)
 

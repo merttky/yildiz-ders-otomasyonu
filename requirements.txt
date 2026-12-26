@@ -21,6 +21,10 @@ keyring>=24.0.0
 # Modern Tk widgets, light/dark appearance
 customtkinter>=5.2.2,<7
 
+# Menu bar / notification area icon
+pystray>=0.19.5,<0.20; sys_platform != "linux"
+pillow>=9.0.0; sys_platform != "linux"
+
 # ── Standard Library (no install needed) ─────────────────────────────────────
 # tkinter - GUI base (built-in)
 # json - Data storage (built-in)

@@ -2,8 +2,8 @@
 from __future__ import annotations
 
 import datetime
-from dataclasses import dataclass
-from typing import Dict, List, Optional
+from dataclasses import dataclass, replace
+from typing import Dict, List, Optional, Tuple
 
 from schedule_store import DAYS_CANONICAL, DAY_TR_NAMES, load_schedule, save_schedule, sort_schedule, validate_hour
 from scheduler import JoinResult
@@ -92,6 +92,22 @@ class SchedulePreview:
     def changed(self) -> bool:
         return self.before != self.after
 
+    @property
+    def one_offs(self) -> List[Tuple[str, Dict]]:
+        """New lessons with a single known date. In the first week of a term these may well be weekly."""
+        return [(day, lesson) for day, lessons in self.after.items() for lesson in lessons
+                if lesson.get("date") and lesson not in self.before.get(day, [])]
+
+    def has_weekly(self, lesson: Dict) -> bool:
+        return any(item.get("program_no") == lesson.get("program_no") and not item.get("date")
+                   for lessons in self.after.values() for item in lessons)
+
+    def with_weekly(self, chosen: List[Tuple[str, Dict]]) -> "SchedulePreview":
+        after = {day: [{key: value for key, value in lesson.items() if key != "date"}
+                       if (day, lesson) in chosen else lesson for lesson in lessons]
+                 for day, lessons in self.after.items()}
+        return replace(self, after=sort_schedule(after))
+
 
 def _classify_slots(slots, today):
     """Only a current recurring pattern supports retiring existing hours."""
@@ -172,7 +188,8 @@ def _merge_course(schedule, name, number, proposed, replace, retain):
         if date:
             lesson["date"] = date
         schedule.setdefault(day, []).append(lesson)
-        changes.append("Eklenecek • " + _slot_label(day, lesson))
+        label = _slot_label(day, lesson)
+        changes.append("Eklenecek • " + (label.replace("(tek sefer)", "(tekrarını aşağıdan seçin)") if date else label))
     return changes
 
 

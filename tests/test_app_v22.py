@@ -116,3 +116,49 @@ class AppTests(unittest.TestCase):
         self.app._apply_preview(Mock())
         self.app.show_error.assert_called_once()
         self.app.show_info.assert_not_called()
+
+    def closing_app(self, tray):
+        app = self.app
+        app.root, app.tray, app._settings = Mock(), tray, {}
+        app.root.grab_current.return_value = None
+        app._explain_background = Mock()
+        return app
+
+    def test_closing_explains_once_then_hides_and_keeps_running(self):
+        app = self.closing_app(Mock(active=True))
+        app.scheduler = Mock()
+        app.on_close()
+        app._explain_background.assert_called_once()
+        app.root.withdraw.assert_not_called()
+        app._settings["background_explained"] = True
+        app.on_close()
+        app.root.withdraw.assert_called_once()
+        app.tray.announce.assert_called_once()
+        app.scheduler.stop.assert_not_called()
+
+    def test_window_is_never_hidden_without_an_icon(self):
+        for tray in (None, Mock(active=False)):
+            app = self.closing_app(tray)
+            app._settings["background_explained"] = True
+            app.on_close()
+            app.root.withdraw.assert_not_called()
+            app.root.iconify.assert_called_once()
+
+    def test_tray_status_does_not_promise_while_paused(self):
+        app = self.app
+        app.scheduler = Mock(is_running=True)
+        app.scheduler.get_next_lesson.return_value = dict(self.lesson, day_label="yarın")
+        app.session_manager = Mock(auth_failed=False, last_error="")
+        self.assertEqual(app._tray_status("Otomasyon açık"), "Sıradaki: Demo · yarın 09:00")
+        app.session_manager.auth_failed = True
+        self.assertEqual(app._tray_status("Otomasyon duraklatıldı"), "Otomasyon duraklatıldı")
+
+    @patch("ui_theme.sys.platform", "win32")
+    @patch("ui_theme.ctypes.windll", create=True)
+    def test_scaled_windows_screen_uses_real_pixels(self, windll):
+        # A 3024x1700 screen at 200%, where Tk still reports half of it.
+        windll.user32.GetSystemMetrics.side_effect = (3024, 1700).__getitem__
+        root = Mock(**{"_get_window_scaling.return_value": 2, "winfo_screenwidth.return_value": 1512,
+                       "winfo_screenheight.return_value": 850})
+        ui_theme.place_main_window(root, 760, 640)
+        root.geometry.assert_called_once_with("760x640+752+140")

@@ -54,3 +54,17 @@ class AppDataTests(unittest.TestCase):
         again = app_data.acquire_single_instance(self.new)
         self.assertIsNotNone(again)
         again.close()
+
+    def test_settings_round_trip_and_damage(self):
+        app_data.prepare(self.new, self.old)
+        self.assertEqual(app_data.load_settings(self.new), {})
+        app_data.save_settings(self.new, {"keep_awake": True})
+        self.assertEqual(app_data.load_settings(self.new), {"keep_awake": True})
+        (self.new / "settings.json").write_text("[")
+        self.assertEqual(app_data.load_settings(self.new), {})
+
+    def test_show_request_is_taken_once(self):
+        app_data.prepare(self.new, self.old)
+        app_data.request_show(self.new)
+        self.assertTrue(app_data.take_show_request(self.new))
+        self.assertFalse(app_data.take_show_request(self.new))

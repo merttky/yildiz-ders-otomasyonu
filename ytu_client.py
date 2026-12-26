@@ -879,12 +879,12 @@ class YTUSessionManager:
     session recovery on expiration, and account lockout protection.
     """
 
-    def __init__(self, username: str, password: str):
+    def __init__(self, username: str, password: str, use_cache: bool = True):
         self._lock = threading.RLock()
         self.username = username.strip() if username else ""
         self.password = password
         self.client = YTUClient(username=self.username, password=self.password)
-        self._try_cache = True
+        self._try_cache = use_cache
         self.reset_auth_lockout()
 
     def update_credentials(self, username: str, password: str) -> None:

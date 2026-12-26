@@ -210,3 +210,19 @@ class SchedulerV22Tests(unittest.TestCase):
         now = self.now.replace(minute=45)
         self.assertFalse(self.engine.is_lesson_in_window("09:00", now)[0])
         self.assertEqual(self.check(45), [])
+
+    def test_missed_lessons_are_only_the_unnoticed_ones(self):
+        since, week_later = self.now, self.now + dt.timedelta(days=7)
+        end = self.now.replace(hour=10, minute=30)
+        self.assertEqual(self.engine.missed_between(since, end - dt.timedelta(seconds=1)), [])
+        self.assertEqual(self.engine.missed_between(since, end), [(self.now.date(), self.lesson)])
+        self.assertEqual(self.engine.missed_between(end, end + dt.timedelta(hours=1)), [])
+        # A long absence reports only the last week.
+        self.assertEqual(len(self.engine.missed_between(since - dt.timedelta(days=60), week_later)), 1)
+        self.join.return_value = False
+        self.check(0)  # Tracked but never opened: reported at the time.
+        self.assertEqual(self.engine.missed_between(since, end), [])
+        self.engine.last_attempt_timestamps.clear()
+        self.join.return_value = True
+        self.check(1)
+        self.assertEqual(self.engine.missed_between(since, end), [])

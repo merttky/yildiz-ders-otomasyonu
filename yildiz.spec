@@ -13,8 +13,9 @@ analysis = Analysis(
     ["main.py"],
     pathex=[SPECPATH],
     datas=[("assets/icon.png", "assets"), ("assets/icon.ico", "assets")],
-    hiddenimports=["keyring.backends.macOS", "keyring.backends.Windows"],
-    excludes=["PIL", "numpy", "pytest"],
+    hiddenimports=["keyring.backends.macOS", "keyring.backends.Windows",
+                   "pystray._darwin" if MAC else "pystray._win32"],
+    excludes=["numpy", "pytest"],
 )
 archive = PYZ(analysis.pure)
 options = dict(name=FILE_NAME, console=False, upx=False)

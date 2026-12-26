@@ -1,6 +1,6 @@
 """
 YILDIZ Ders Otomasyonu - Main GUI & Application
-v2.5 - Selenium-free, Lightweight & Thread-Safe
+v2.6 - Selenium-free, Lightweight & Thread-Safe
 """
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import logging
 import queue
 import sys
 import threading
+import webbrowser
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -19,11 +20,13 @@ import customtkinter as ctk
 import requests
 
 import ui_theme as ui
-from app_data import acquire_single_instance, prepare
+from app_data import (
+    acquire_single_instance, load_settings, prepare, request_show, save_settings, take_show_request,
+)
 from automation_service import (
     ERROR_MESSAGES, apply_schedule_preview, launch_lesson, preview_schedules,
 )
-from readiness import check_readiness, run_rehearsal
+from readiness import check_readiness, run_rehearsal, zoom_installed
 from config import (
     APP_NAME,
     APP_VERSION,
@@ -61,6 +64,7 @@ from schedule_store import (
 )
 from scheduler import JoinResult, LessonScheduler
 from telegram_notifier import find_chat, send_message, valid_token
+from tray import Tray
 from ytu_client import YTUSessionManager
 
 logger = logging.getLogger(__name__)
@@ -108,6 +112,7 @@ class AutomationApp:
     _password = ""
     _account_window = None
     telegram: Tuple[str, str] = ("", "")
+    tray: Optional[Tray] = None
 
     def __init__(self, root: ctk.CTk):
         self.root = root
@@ -122,6 +127,9 @@ class AutomationApp:
         self._closing = False
         self._saving = False
         self._status_after_id: Optional[str] = None
+        self._settings = load_settings(DATA_DIR)
+        self._last_seen = self._saved_last_seen()
+        self._missed: List[Tuple[datetime.date, Dict]] = []
 
         # Build UI layout
         ui.setup(root)
@@ -144,12 +152,24 @@ class AutomationApp:
             notify_auth_failed_callback=self._on_notify_auth_failed,
             on_auth_failed_alert=self._on_auth_failed_alert,
         )
+        self._toggle_awake()
+        self.tray = Tray(lambda: self.ui_call(self.show_window), lambda: self.ui_call(self.quit))
         self.scheduler.start()
         self.refresh_lesson_list()
         self._drain_events()
 
-        # Bind window close event
+        # Closing the window keeps the automation running; quitting is a separate action.
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+        if sys.platform == "darwin":
+            self.root.createcommand("::tk::mac::ReopenApplication", self.show_window)
+            self.root.createcommand("::tk::mac::Quit", lambda: self.root.after(0, self.quit))
+        take_show_request(DATA_DIR)
+        self._watch_show_request()
+
+    def _set_setting(self, key: str, value) -> None:
+        if self._settings.get(key) != value:
+            self._settings[key] = value
+            save_settings(DATA_DIR, self._settings)
 
     # ── Thread-Safe UI Helpers ───────────────────────────────────────────────
 
@@ -185,7 +205,7 @@ class AutomationApp:
         body = ctk.CTkFrame(self.root, fg_color="transparent")
         body.pack(fill="both", expand=True, padx=20, pady=16)
         body.grid_columnconfigure(0, weight=1)
-        body.grid_rowconfigure(4, weight=1)
+        body.grid_rowconfigure(5, weight=1)
 
         top = ctk.CTkFrame(body, fg_color="transparent")
         top.grid(row=0, sticky="ew", pady=(0, 12))
@@ -219,25 +239,35 @@ class AutomationApp:
         self.activity_label.grid(row=2, sticky="ew", padx=4, pady=(8, 0))
         self.activity_label.grid_remove()
 
+        self.notice = ctk.CTkFrame(body)
+        self.notice.grid(row=3, sticky="ew", pady=(12, 0))
+        self.notice.grid_columnconfigure(0, weight=1)
+        self.notice_label = ui.label(self.notice, color=ui.WARNING, wraplength=520)
+        self.notice_label.grid(row=0, column=0, sticky="ew", padx=16, pady=10)
+        ui.button(self.notice, "Tamam", self._dismiss_missed).grid(row=0, column=1, padx=12, pady=10)
+        self.notice.grid_remove()
+
         heading = ctk.CTkFrame(body, fg_color="transparent")
-        heading.grid(row=3, sticky="ew", pady=(16, 8))
+        heading.grid(row=4, sticky="ew", pady=(16, 8))
         ui.label(heading, "Ders programı", 16, "bold").pack(side="left", padx=2)
         ui.button(heading, "Derslerimi Getir", self.open_course_selector).pack(side="right")
 
         self.lessons = ui.ScrollList(body)
-        self.lessons.grid(row=4, sticky="nsew")
+        self.lessons.grid(row=5, sticky="nsew")
         self.lessons.grid_columnconfigure(0, weight=1)
 
         bottom = ctk.CTkFrame(body, fg_color="transparent")
-        bottom.grid(row=5, sticky="ew", pady=(12, 0))
-        self.awake_var = tk.BooleanVar(value=False)
+        bottom.grid(row=6, sticky="ew", pady=(12, 0))
+        self.awake_var = tk.BooleanVar(value=self._settings.get("keep_awake") is True)
         ctk.CTkSwitch(bottom, text="Ders sırasında bilgisayar uyumasın", variable=self.awake_var, onvalue=True,
                       offvalue=False, command=self._toggle_awake).pack(side="left", padx=2)
+        ui.button(bottom, "Çıkış", self._confirm_quit, "quiet").pack(side="right")
         self.rehearse_button = ui.button(bottom, "Çevrimdışı Prova", self.rehearse, "quiet")
         self.rehearse_button.pack(side="right")
 
     def _toggle_awake(self):
         self.scheduler.keep_awake = self.awake_var.get()
+        self._set_setting("keep_awake", self.scheduler.keep_awake)
 
     def rehearse(self):
         ui.set_enabled(self.rehearse_button, False)
@@ -282,7 +312,9 @@ class AutomationApp:
             entry.bind("<Return>", lambda event: self.save_user_credentials())
             entries.append(entry)
         self.username_entry, self.password_entry = entries
-        ui.button(body, "Kaydet", self.save_user_credentials, "primary").pack(side="right", pady=(6, 0))
+        self.account_error = ui.label(body, color=ui.DANGER, wraplength=360)
+        self.account_save = ui.button(body, "Giriş Yap ve Kaydet", self.save_user_credentials, "primary")
+        self.account_save.pack(side="right", pady=(6, 0))
         ui.button(body, "İptal", window.destroy).pack(side="right", padx=8, pady=(6, 0))
         entries[1 if entries[0].get() else 0].focus_set()
 
@@ -296,49 +328,79 @@ class AutomationApp:
 
         if self._saving:
             return
-        self._saving = True
-        session = self.session_manager
+        self._set_checking(True)
 
         def worker():
-            try:
-                saved = save_credentials(username=username, password=password)
-                if session is None:
-                    updated = YTUSessionManager(username, password)
-                else:
-                    session.update_credentials(username, password)
-                    session.reset_auth_lockout()
-                    updated = session
-                self.ui_call(self._save_finished, updated, saved)
-            except Exception:
-                self.ui_call(self._save_finished, None, False)
+            # Keep using the current session until the new login is known to be good.
+            session = YTUSessionManager(username, password, use_cache=False)
+            code = "" if session.ensure_logged_in() else session.last_error or "SERVER"
+            self.ui_call(self._login_checked, session, code)
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _save_finished(self, session: Optional[YTUSessionManager], saved: bool) -> None:
-        self._saving = False
-        if session is None:
-            self.show_error("Hata", "Giriş bilgileri güncellenemedi.")
+    def _account_open(self) -> bool:
+        return bool(self._account_window and self._account_window.winfo_exists())
+
+    def _set_checking(self, checking: bool, error: str = "") -> None:
+        self._saving = checking
+        if self._account_open():
+            self.account_save.configure(text="Kontrol ediliyor…" if checking else "Giriş Yap ve Kaydet")
+            ui.set_enabled(self.account_save, not checking)
+            self.account_error.configure(text=error)
+            if error:
+                self.account_error.pack(fill="x", before=self.account_save)
+            else:
+                self.account_error.pack_forget()
+        elif error:
+            self.show_error("Giriş yapılamadı", error)
+        self._update_status()
+
+    def _login_checked(self, session: YTUSessionManager, code: str) -> None:
+        if code == "AUTH_FAILED":
+            self._set_checking(False, "LMS girişi reddetti. E-posta ve şifrenizi kontrol edin.")
             return
+        if code.startswith("LOGIN_") and not messagebox.askyesno(
+                "Giriş doğrulanamadı", "LMS girişi onaylamadı. E-posta veya şifre yanlış olabilir.\n\n"
+                "Yine de kaydedilsin mi?"):
+            self._set_checking(False, "Giriş doğrulanamadı. Bilgiler kaydedilmedi.")
+            return
+
+        def worker():
+            try:
+                saved = save_credentials(username=session.username, password=session.password)
+            except Exception:
+                saved = False
+            self.ui_call(self._save_finished, session, code, saved)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _save_finished(self, session: YTUSessionManager, code: str, saved: bool) -> None:
         self.session_manager = session
         self._last_launch = ""
-        if self._account_window and self._account_window.winfo_exists():
+        if self._account_open():
             self._account_window.destroy()
         self._account_window = None
-        self._update_status()
-        if saved:
-            self.show_info("Bilgi", "Bilgiler kaydedildi. Oturum ilk istekte doğrulanacak.")
-        else:
+        self._set_checking(False)
+        first_setup = not code and not load_schedule()
+        if not saved:
             self.show_warning("Kayıt tamamlanamadı", "Güvenli kayıt yapılamadı. Girdiğiniz bilgiler "
                               "bu oturumda kullanılacak. Sistem parola kasasını kontrol edin.")
+        elif code:
+            self.show_warning("Giriş denenemedi", f"{ERROR_MESSAGES.get(code, 'LMS yanıt vermedi.')}\n\n"
+                              "Bilgileriniz kaydedildi. Giriş dersten önce yeniden denenecek.")
+        elif not first_setup:
+            self.show_info("Bilgi", "Giriş başarılı. Bilgileriniz kaydedildi.")
+        if first_setup:
+            self.ui_call(self.open_course_selector)
 
     def _auth_blocked(self) -> bool:
-        return self._saving or bool(self.session_manager and (
+        return bool(self.session_manager and (
             self.session_manager.auth_failed or self.session_manager.last_error == "LOGIN_UNCONFIRMED"
         ))
 
     def _saved_session(self) -> Optional[YTUSessionManager]:
         if self._saving:
-            self.show_info("Bilgi", "Giriş bilgileri kaydediliyor. Lütfen bekleyin.")
+            self.show_info("Bilgi", "Giriş bilgileri kontrol ediliyor. Lütfen bekleyin.")
             return None
         session = self.session_manager
         if not session:
@@ -508,7 +570,7 @@ class AutomationApp:
 
     def _automation_state(self) -> Tuple[str, Tuple[str, str]]:
         if self._saving:
-            return "Bilgiler kaydediliyor", ui.WARNING
+            return "Giriş kontrol ediliyor", ui.WARNING
         if self._auth_blocked():
             return "Otomasyon duraklatıldı", ui.DANGER
         if not self.session_manager:
@@ -558,6 +620,7 @@ class AutomationApp:
             self._status_after_id = None
 
         try:
+            self._check_missed(now)
             state, color = self._automation_state()
             self.state_label.configure(text=state)
             self.state_dot.configure(text_color=color)
@@ -566,6 +629,8 @@ class AutomationApp:
             self.hero_title.configure(text=title)
             self.hero_detail.configure(text=detail)
             self.hero_button.configure(text=action, command=command)
+            if self.tray:
+                self.tray.update(self._tray_status(state))
             self.activity_label.configure(text=self._last_launch)
             if self._last_launch:
                 self.activity_label.grid()
@@ -575,6 +640,41 @@ class AutomationApp:
             logger.debug(f"Status update error: {e}")
         finally:
             self._status_after_id = self.root.after(30000, self._update_status)
+
+    def _tray_status(self, state: str) -> str:
+        lesson = self.scheduler.get_next_lesson()
+        if self._auth_blocked() or not self.session_manager or not self.scheduler.is_running or not lesson:
+            return state
+        return f"Sıradaki: {lesson['desc']} · {lesson['day_label']} {lesson['hour']}"
+
+    # ── Missed lessons ───────────────────────────────────────────────────────
+
+    def _saved_last_seen(self) -> datetime.datetime:
+        now = datetime.datetime.now()
+        try:
+            return min(now, datetime.datetime.fromisoformat(self._settings["last_seen"]))
+        except (KeyError, TypeError, ValueError):
+            return now
+
+    def _check_missed(self, now: datetime.datetime) -> None:
+        """Runs every 30 seconds, so a long gap means the app was closed or the computer slept."""
+        since, self._last_seen = self._last_seen, now
+        self._missed += self.scheduler.missed_between(since, now)
+        saved = self._settings.get("last_seen", "")
+        if not saved or saved[:15] != now.isoformat()[:15]:  # Write at most every ten minutes.
+            self._set_setting("last_seen", now.isoformat(timespec="seconds"))
+        if self._missed:
+            names = [f"{DAY_TR_NAMES[DAYS_CANONICAL[date.weekday()]]} {lesson['hour']} {lesson['desc']}"
+                     for date, lesson in self._missed]
+            extra = f" ve {len(names) - 3} ders daha" if len(names) > 3 else ""
+            self.notice_label.configure(
+                text=f"Girilemeyen ders: {', '.join(names[:3])}{extra}\n"
+                     "Uygulama kapalıydı, bilgisayar uykudaydı veya giriş duraklatılmıştı.")
+            self.notice.grid()
+
+    def _dismiss_missed(self) -> None:
+        self._missed = []
+        self.notice.grid_remove()
 
     def delete_lesson(self, day: str, idx: int, lesson: Dict) -> None:
         if not messagebox.askyesno("Dersi sil", f"{lesson['desc']} · {lesson['hour']} kaydı silinsin mi?"):
@@ -675,6 +775,27 @@ class AutomationApp:
         summary = ctk.CTkTextbox(body, wrap="word", font=ui.font(13), state="disabled")
         summary.pack(fill="both", expand=True)
 
+        def repeat_choices(preview):
+            """Ask instead of guessing: one date can be a make-up lesson or the first week of term."""
+            if not preview.one_offs:
+                return lambda: preview
+            # Packed before the summary, so that the summary gives up space first.
+            frame = ui.ScrollList(body, height=min(132, 44 * len(preview.one_offs)))
+            frame.pack(side="bottom", fill="x", before=summary)
+            frame.grid_columnconfigure(0, weight=1)
+            ui.label(body, "LMS'de tek tarihi görünen dersler ne sıklıkta?", weight="bold").pack(
+                side="bottom", fill="x", pady=(12, 6), before=summary)
+            choices = []
+            for day, lesson in preview.one_offs:
+                name = ui.label(frame, f"{lesson['desc']} · {DAY_TR_NAMES[day]} {lesson['hour']}", wraplength=290)
+                choice = ctk.CTkSegmentedButton(frame, values=["Her hafta", "Tek sefer"])
+                choice.set("Tek sefer" if preview.has_weekly(lesson) else "Her hafta")
+                name.grid(column=0, sticky="w", padx=(10, 0), pady=6)
+                choice.grid(row=name.grid_info()["row"], column=1, sticky="e", padx=(8, 0))
+                choices.append((choice, day, lesson))
+            return lambda: preview.with_weekly(
+                [(day, lesson) for choice, day, lesson in choices if choice.get() == "Her hafta"])
+
         def finish(preview):
             if not dialog.winfo_exists():
                 return
@@ -688,9 +809,12 @@ class AutomationApp:
             summary.insert("1.0", preview.summary)
             summary.configure(state="disabled")
             if preview.changed:
+                chosen = repeat_choices(preview)
+
                 def apply():
+                    final = chosen()
                     dialog.destroy()
-                    self._apply_preview(preview)
+                    self._apply_preview(final)
                 close_button.configure(text="Vazgeç")
                 ui.button(buttons, "Değişiklikleri uygula", apply, "primary").pack(
                     side="right", padx=(8, 0), before=close_button)
@@ -710,8 +834,18 @@ class AutomationApp:
         except (OSError, ValueError):
             self.show_error("Güncelleme başarısız", "Program değişmiş veya yazılamıyor. Derslerinizi yeniden getirin.")
         else:
-            self.show_info("Ders programı", result)
+            self.ui_call(self._show_ready, result)
         self.refresh_lesson_list()
+
+    def _show_ready(self, result: str) -> None:
+        lesson = self.scheduler.get_next_lesson()
+        if lesson:
+            result += (f"\n\nSıradaki ders: {lesson['desc']}, {lesson['day_label']} {lesson['hour']}. "
+                       "Bilgisayar açık ve uygulama çalışıyorsa otomatik girilecek. Pencereyi kapatabilirsiniz.")
+        messagebox.showinfo("Hazırsınız" if lesson else "Ders programı", result)
+        if zoom_installed() is False and messagebox.askyesno(
+                "Zoom bulunamadı", "Derslere girmek için Zoom uygulaması gerekli. İndirme sayfası açılsın mı?"):
+            webbrowser.open("https://zoom.us/download")
 
     def _preflight(self, lesson):
         try:
@@ -810,6 +944,7 @@ class AutomationApp:
         notify_auth_failed(self._channels, course_name, hour)
 
     def _on_auth_failed_alert(self) -> None:
+        self.ui_call(self.show_window)
         self.show_error(
             "Giriş Başarısız (Hesap Koruması)",
             "Giriş bilgileri doğrulanamadı.\n\n"
@@ -817,9 +952,76 @@ class AutomationApp:
             "Lütfen bilgilerinizi kontrol edip Hesap penceresinden yeniden kaydedin."
         )
 
+    # ── Background mode ──────────────────────────────────────────────────────
+
+    def show_window(self) -> None:
+        self.root.deiconify()
+        self.root.lift()
+        self.root.focus_force()
+        self._update_status()
+
+    def _watch_show_request(self) -> None:
+        """Opening the app again shows the window of the copy that is already running."""
+        if take_show_request(DATA_DIR):
+            self.show_window()
+        if not self._closing:
+            self.root.after(500, self._watch_show_request)
+
     def on_close(self) -> None:
+        """Hide the window. Explain it the first time, so that nobody is left guessing."""
+        if self.root.grab_current():
+            self.root.grab_current().winfo_toplevel().lift()
+        elif self._settings.get("background_explained"):
+            self._hide()
+        else:
+            self._explain_background()
+
+    def _hide(self) -> None:
+        if self.tray and self.tray.active:
+            self.root.withdraw()
+            self.tray.announce(self.root.after)
+        else:
+            self.root.iconify()
+
+    def _explain_background(self) -> None:
+        if not (self.tray and self.tray.active):
+            where = "Pencere küçültülecek."
+        elif sys.platform == "darwin":
+            where = "Ekranın sağ üstündeki mavi yıldız simgesi, uygulamanın çalıştığını gösterir."
+        else:
+            where = ("Saatin yanındaki mavi yıldız simgesi, uygulamanın çalıştığını gösterir. "
+                     "Göremezseniz ^ işaretine basın.")
+        window = ui.dialog(self.root, "Arka planda çalışacak")
+        body = ctk.CTkFrame(window, fg_color="transparent")
+        body.pack(fill="both", expand=True, padx=22, pady=20)
+        ui.label(body, "Uygulama arka planda çalışmaya devam edecek", 17, "bold").pack(fill="x")
+        ui.label(body, f"Derslerinize pencere kapalıyken de otomatik girilir.\n\n{where} Pencereyi oradan "
+                 "yeniden açabilir veya uygulamadan çıkabilirsiniz.", wraplength=420).pack(fill="x", pady=(8, 18))
+
+        def hide():
+            self._set_setting("background_explained", True)
+            window.destroy()
+            self._hide()
+
+        proceed = ui.button(body, "Arka Planda Çalış", hide, "primary")
+        proceed.pack(side="right")
+        ui.button(body, "Uygulamadan Çık", self.quit).pack(side="right", padx=8)
+        window.bind("<Return>", lambda event: hide())
+        window.after(50, window.focus_force)
+
+    def _confirm_quit(self) -> None:
+        if messagebox.askyesno("Uygulamadan çık", "Çıkarsanız derslere otomatik girilmez. "
+                               "Çalışmaya devam etmesi için pencereyi kapatmanız yeterli.\n\nYine de çıkılsın mı?"):
+            self.quit()
+
+    def quit(self) -> None:
         """Gracefully shuts down scheduler, cancels status timers, and closes UI."""
+        if self._closing:
+            return
         self._closing = True
+        self._set_setting("last_seen", datetime.datetime.now().isoformat(timespec="seconds"))
+        if self.tray:
+            self.tray.stop()
         logger.info("Application closing...")
         if self._status_after_id:
             try:
@@ -834,7 +1036,7 @@ class AutomationApp:
         self.root.destroy()
 
 
-def self_test(root: ctk.CTk) -> int:
+def self_test(root: ctk.CTk, app: AutomationApp) -> int:
     """Check that a packaged build is complete, without accounts or network. Used by the release build."""
     try:
         import keyring
@@ -847,6 +1049,7 @@ def self_test(root: ctk.CTk) -> int:
             "keyring": type(keyring.get_keyring()).__module__ != "keyring.backends.fail",
             "parser": BeautifulSoup("<p>ok</p>", "lxml").p.text == "ok",
             "certificates": Path(requests.certs.where()).is_file(),
+            "tray": app.tray.active,
             "icon": (BASE_DIR / "assets" / "icon.ico").is_file(),
         }
         failed = [name for name, passed in checks.items() if not passed]
@@ -869,14 +1072,14 @@ def main() -> int:
         messagebox.showerror(APP_NAME, f"Veri klasörü kullanılamıyor.\n{DATA_DIR}\n\n{error.strerror}")
         return 1
     if lock is None:
-        root.withdraw()
-        messagebox.showinfo(APP_NAME, "Uygulama zaten açık.")
+        request_show(DATA_DIR)
+        root.destroy()
         return 0
     setup_logging()
     app = AutomationApp(root)
     if "--self-test" in sys.argv:
-        code = self_test(root)
-        app.on_close()
+        code = self_test(root, app)
+        app.quit()
         return code
     root.mainloop()
     return 0

@@ -410,6 +410,23 @@ class LessonScheduler:
                 self._last_errors[key] = result.message
         return triggered
 
+    def missed_between(self, since: datetime.datetime, now: datetime.datetime) -> List[Tuple[datetime.date, Dict]]:
+        """Lessons that ended unnoticed: the app was closed, the computer slept or logins were paused.
+
+        Attempted and conflicting lessons were already reported when it happened.
+        """
+        # Launch history is only kept for a week.
+        since = max(since, now - datetime.timedelta(days=7))
+        schedule = load_schedule(self.schedule_file)
+        known = (self.joined_keys, self.uncertain_keys, self.last_attempt_timestamps, self._conflict_keys)
+        missed = []
+        for offset in range((now.date() - since.date()).days + 1):
+            date = since.date() + datetime.timedelta(days=offset)
+            for slot in self._slots(schedule, date, now.tzinfo):
+                if since < slot.end <= now and not any(slot.key in keys for keys in known):
+                    missed.append((date, slot.lesson))
+        return missed
+
     def _run_loop(self) -> None:
         """Background thread execution loop."""
         logger.info(

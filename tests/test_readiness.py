@@ -2,14 +2,14 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from readiness import _zoom_installed, check_readiness, run_rehearsal
+from readiness import zoom_installed, check_readiness, run_rehearsal
 
 
 class ReadinessTests(unittest.TestCase):
     def setUp(self):
         self.session = Mock(last_error="")
         self.session.get_courses_safe.return_value = [{"no": 42, "name": "IŞIK  BİLİMİ"}]
-        probe = patch("readiness._zoom_installed", return_value=True)
+        probe = patch("readiness.zoom_installed", return_value=True)
         self.zoom = probe.start()
         self.addCleanup(probe.stop)
 
@@ -56,13 +56,13 @@ class ZoomProbeTests(unittest.TestCase):
                 "os.environ", {"APPDATA": "/fake"}, clear=True
             ), patch("readiness.Path.home", return_value=Path("/fake")):
                 exists.side_effect = lambda path: path.name == filename
-                self.assertTrue(_zoom_installed())
+                self.assertTrue(zoom_installed())
                 exists.side_effect = lambda path: False
-                self.assertFalse(_zoom_installed())
+                self.assertFalse(zoom_installed())
 
     @patch("readiness.sys.platform", "linux")
     def test_unsupported_platform(self):
-        self.assertIsNone(_zoom_installed())
+        self.assertIsNone(zoom_installed())
 
 
 class RehearsalTests(unittest.TestCase):

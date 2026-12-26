@@ -80,6 +80,15 @@ jobs:
           [System.Windows.Forms.SendKeys]::SendWait('{TAB} ')
           Start-Sleep 3
           Capture dialog
+          [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+          Start-Sleep 2
+          [System.Windows.Forms.SendKeys]::SendWait('%{F4}')
+          Start-Sleep 3
+          Capture close-explained
+          [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+          Start-Sleep 3
+          Capture background
+          # A second start must bring back the hidden window.
           Start-Process dist/YILDIZ-Ders-Otomasyonu.exe
           Start-Sleep 10
           Capture second-instance

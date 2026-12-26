@@ -16,7 +16,7 @@ from ytu_client import YTUSessionManager
 from zoom_launcher import LaunchResult, convert_to_zoom_protocol
 
 
-def _zoom_installed() -> Optional[bool]:
+def zoom_installed() -> Optional[bool]:
     """Look for Zoom in common locations without invoking any protocol handler."""
     try:
         if sys.platform == "darwin":
@@ -51,7 +51,7 @@ def check_readiness(session: Optional[YTUSessionManager], lesson: dict) -> Tuple
     if len(matches) != 1:
         return False, ERROR_MESSAGES["AMBIGUOUS" if matches else "COURSE_NOT_FOUND"]
 
-    installed = _zoom_installed()
+    installed = zoom_installed()
     if installed is None:
         return False, "LMS ve ders hazır. Zoom kurulumu doğrulanamadı."
     if not installed:

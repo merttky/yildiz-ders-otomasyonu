@@ -4,9 +4,11 @@ Colors are (light, dark) pairs; CustomTkinter follows the system appearance.
 """
 from __future__ import annotations
 
+import ctypes
 import sys
 import tkinter as tk
 from tkinter import font as tkfont
+from typing import Tuple
 
 import customtkinter as ctk
 
@@ -56,6 +58,10 @@ def setup(root: tk.Misc) -> None:
                             border_color=("#6B7A88", "#7E8D9B"), checkmark_color="#FFFFFF", text_color=TEXT),
         "CTkSwitch": dict(progress_color=ACCENT, fg_color=("#8A98A6", "#4A5866"), button_color="#FFFFFF",
                           button_hover_color="#FFFFFF", text_color=TEXT),
+        "CTkSegmentedButton": dict(corner_radius=8, selected_color=ACCENT, selected_hover_color=ACCENT_HOVER,
+                                   fg_color=("#66747F", "#3B4855"), unselected_color=("#66747F", "#3B4855"),
+                                   unselected_hover_color=("#53616C", "#4A5866"),
+                                   text_color=("#FFFFFF", "#FFFFFF")),
         "CTkProgressBar": dict(progress_color=ACCENT, fg_color=LINE),
         "CTkTextbox": dict(corner_radius=8, border_width=1, fg_color=SURFACE, border_color=LINE, text_color=TEXT),
         "CTkScrollbar": dict(button_color=("#B4C0CB", "#3B4855"), button_hover_color=("#8A98A6", "#53616F")),
@@ -124,10 +130,20 @@ def keep_inside(position: int, size: int, screen: int, margin: int) -> int:
     return max(0, min(position, screen - size - margin))
 
 
+def screen_size(window) -> Tuple[int, int]:
+    """Tk on Windows can keep the size from before display scaling was enabled; ask the system."""
+    if sys.platform == "win32":
+        metrics = ctypes.windll.user32.GetSystemMetrics
+        width, height = metrics(0), metrics(1)
+        if width and height:
+            return width, height
+    return window.winfo_screenwidth(), window.winfo_screenheight()
+
+
 def place_main_window(root: ctk.CTk, width: int, height: int) -> None:
     """Open centered, and shorter than planned on small screens."""
     scale = root._get_window_scaling()
-    screen_width, screen_height = root.winfo_screenwidth(), root.winfo_screenheight()
+    screen_width, screen_height = screen_size(root)
     height = min(height, int((screen_height - SCREEN_MARGIN) / scale))
     x = max(0, int((screen_width - width * scale) / 2))
     y = keep_inside(int((screen_height - height * scale) / 3), int(height * scale), screen_height, SCREEN_MARGIN)
@@ -157,8 +173,9 @@ def dialog(parent, title: str, *, width: int = 0, height: int = 0) -> ctk.CTkTop
         h = int(height * scale) or window.winfo_reqheight()
         x = parent.winfo_rootx() + (parent.winfo_width() - w) // 2
         y = parent.winfo_rooty() + max(0, (parent.winfo_height() - h) // 3)
-        x = keep_inside(x, w, window.winfo_screenwidth(), 10)
-        y = keep_inside(y, h, window.winfo_screenheight(), SCREEN_MARGIN)
+        screen_width, screen_height = screen_size(window)
+        x = keep_inside(x, w, screen_width, 10)
+        y = keep_inside(y, h, screen_height, SCREEN_MARGIN)
         tk.Toplevel.geometry(window, f"+{x}+{y}")
         window.lift()
 
@@ -178,6 +195,7 @@ class ScrollList(ctk.CTkScrollableFrame):
 
     def __init__(self, master, **options):
         super().__init__(master, **options)
+        self._scrollbar.configure(height=0)  # Its default height would override a shorter list.
         self._wrapped = []
         self._wrap_reserved = 0
         self.bind("<Configure>", self._rewrap, add=True)

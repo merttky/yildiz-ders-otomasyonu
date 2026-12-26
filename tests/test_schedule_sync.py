@@ -71,6 +71,17 @@ class ScheduleSyncTests(unittest.TestCase):
             self.lesson, dict(self.lesson, hour="12:00", date=date, source="lms")])
         self.assertFalse(self.preview(slot).changed)
 
+    def test_first_week_lesson_can_be_made_weekly(self):
+        slot = dict(day=self.day, start_time="09:00", end_time="10:50", dates=[self.next_week.isoformat()])
+        preview = self.preview(slot)
+        [(day, lesson)] = preview.one_offs
+        self.assertFalse(preview.has_weekly(lesson))
+        self.assertIn("aşağıdan seçin", preview.summary)
+        self.assertEqual(preview.with_weekly([]).after, preview.after)
+        service.apply_schedule_preview(preview.with_weekly([(day, lesson)]))
+        self.assertEqual(store.load_schedule()[self.day], [dict(self.lesson, end_time="10:50", source="lms")])
+        self.assertFalse(self.preview(slot).changed)
+
     def test_past_slots_are_not_reintroduced_alongside_new_weekly_lessons(self):
         dates = [(self.next_week + datetime.timedelta(days=i)).isoformat() for i in (-35, -28, 0, 7)]
         preview = self.preview(dict(day=self.day, start_time="09:00", dates=dates[:2]),

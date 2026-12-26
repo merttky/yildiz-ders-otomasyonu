@@ -3,6 +3,7 @@ Startup helpers for the per-user data folder.
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
@@ -40,6 +41,37 @@ def prepare(data_dir: Path, old_dir: Path) -> None:
         for path in copied:
             path.unlink(missing_ok=True)
         raise
+
+
+def load_settings(data_dir: Path) -> dict:
+    """Preferences only; accounts and secrets live elsewhere. Unreadable settings mean defaults."""
+    try:
+        data = json.loads((data_dir / "settings.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_settings(data_dir: Path, settings: dict) -> None:
+    temp = data_dir / "settings.tmp"
+    try:
+        temp.write_text(json.dumps(settings, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(temp, data_dir / "settings.json")
+    except OSError:
+        logger.warning("Could not save settings")
+
+
+def request_show(data_dir: Path) -> None:
+    """Ask the copy that is already running, possibly in the background, to show its window."""
+    (data_dir / "show.request").touch()
+
+
+def take_show_request(data_dir: Path) -> bool:
+    try:
+        (data_dir / "show.request").unlink()
+        return True
+    except OSError:
+        return False
 
 
 def acquire_single_instance(data_dir: Path) -> Optional[IO[str]]:

@@ -1,7 +1,7 @@
 #!/bin/bash
 # ============================================================
 #  YILDIZ Ders Otomasyonu - macOS Baslatici
-#  v2.5.0-beta.2 (self-healing: venv yolu bagimliligi yok)
+#  v2.6.0-beta.1 (self-healing: venv yolu bagimliligi yok)
 # ============================================================
 #
 # Digeri: bu betik sanal ortami (venv) "source" ile AKTIF ETMEZ.
@@ -67,7 +67,7 @@ while [ $# -gt 0 ]; do
 done
 
 printf '========================================\n'
-printf 'YILDIZ Ders Otomasyonu v2.5.0-beta.2\n'
+printf 'YILDIZ Ders Otomasyonu v2.6.0-beta.1\n'
 printf '========================================\n\n'
 
 # ------------------------------------------------------------
@@ -195,7 +195,7 @@ fi
 #      'pip show' yerine gercek import denemesi kullanilir.
 # ------------------------------------------------------------
 deps_installed() {
-    "$VENV_PY" -c 'import requests, bs4, lxml, urllib3, keyring, customtkinter' >/dev/null 2>&1
+    "$VENV_PY" -c 'import requests, bs4, lxml, urllib3, keyring, customtkinter, pystray' >/dev/null 2>&1
 }
 
 info "Bagimliliklar kontrol ediliyor..."
