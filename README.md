@@ -1,4 +1,4 @@
-# YILDIZ Ders Otomasyonu v2.5.0-beta.1
+# YILDIZ Ders Otomasyonu v2.5.0-beta.2
 
 Yıldız Teknik Üniversitesi LMS üzerindeki ders bağlantılarını takip eden ve Zoom’u başlatan masaüstü uygulaması.
 

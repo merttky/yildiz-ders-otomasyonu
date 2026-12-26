@@ -1,7 +1,7 @@
 #!/bin/bash
 # ============================================================
 #  YILDIZ Ders Otomasyonu - macOS Baslatici
-#  v2.5.0-beta.1 (self-healing: venv yolu bagimliligi yok)
+#  v2.5.0-beta.2 (self-healing: venv yolu bagimliligi yok)
 # ============================================================
 #
 # Digeri: bu betik sanal ortami (venv) "source" ile AKTIF ETMEZ.
@@ -67,7 +67,7 @@ while [ $# -gt 0 ]; do
 done
 
 printf '========================================\n'
-printf 'YILDIZ Ders Otomasyonu v2.5.0-beta.1\n'
+printf 'YILDIZ Ders Otomasyonu v2.5.0-beta.2\n'
 printf '========================================\n\n'
 
 # ------------------------------------------------------------
