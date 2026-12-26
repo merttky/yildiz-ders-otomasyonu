@@ -42,7 +42,7 @@ from config import (
     YTU_COCKPIT_URL,
     YTU_LOGIN_URL,
 )
-from turkish_utils import turkish_casefold
+from turkish_utils import turkish_casefold, turkish_contains
 
 # API endpoints
 YTU_ATTEND_URL = f"{YTU_BASE_URL}/ViewLessonProgramAsStudent/AttendLessonProgram"
@@ -664,8 +664,9 @@ class YTUClient:
             if not start or not end or end <= start:
                 malformed = True
                 continue
-            # The 15-minute buffer may also include the previous or next meeting.
-            if target_time is not None and not (start - datetime.timedelta(minutes=15) <= target < end):
+            # The 15-minute buffer may also include the previous meeting. A later start is
+            # allowed: the meeting may have been moved, and the nearest one is chosen below.
+            if target_time is not None and target >= end:
                 continue
             if is_attendance_time_active(candidate["StartTime"], candidate["EndTime"], now):
                 ranked[tuple(candidate.values())] = (abs(start - target), candidate)
@@ -674,11 +675,8 @@ class YTUClient:
             if malformed:
                 self.last_error = "PARSE_ERROR"
             return None
-        ordered = sorted(ranked.values(), key=lambda pair: pair[0])
-        if len(ordered) > 1 and ordered[0][0] == ordered[1][0]:
-            self.last_error = "AMBIGUOUS"
-            return None
-        return ordered[0][1]
+        # Buttons for the same hour: the first on the page wins, rather than missing the lesson.
+        return min(ranked.values(), key=lambda pair: pair[0])[1]
 
     def _attend_lesson(self, params: Dict) -> Optional[str]:
         """Call AttendLessonProgram API to extract Zoom meeting URL."""
@@ -766,17 +764,25 @@ class YTUClient:
             if self.last_error:
                 return None
             programs = self._parse_course_cards(html)
-            if program_no is not None and str(program_no).strip():
-                matches = [p for p in programs if str(p["no"]) == str(program_no).strip()]
-            else:
-                name = turkish_casefold(" ".join((course_name or "").split()))
-                matches = [p for p in programs if name and turkish_casefold(" ".join(p["name"].split())) == name]
+            # Saved number first, then the exact name, then a partial name.
+            number = str(program_no or "").strip()
+            matches = [p for p in programs if number and str(p["no"]) == number]
+            if not matches:
+                name = " ".join((course_name or "").split())
+                matches = [p for p in programs if turkish_contains(name, " ".join(p["name"].split()))]
+                exact = [p for p in matches
+                         if turkish_casefold(" ".join(p["name"].split())) == turkish_casefold(name)]
+                matches = exact or matches
 
-            if len(matches) != 1:
-                self.last_error = "AMBIGUOUS" if matches else "COURSE_NOT_FOUND"
+            if not matches:
+                self.last_error = "COURSE_NOT_FOUND"
                 return None
-            attendance = self._get_active_attendance(matches[0]["no"], target_time=target_time, debug=debug)
-            return self._attend_lesson(attendance) if attendance else None
+            for program in matches:
+                attendance = self._get_active_attendance(program["no"], target_time=target_time, debug=debug)
+                link = self._attend_lesson(attendance) if attendance else None
+                if link:
+                    return link
+            return None
 
     def get_all_courses(self) -> List[Dict]:
         """Fetches all registered courses from Cockpit."""

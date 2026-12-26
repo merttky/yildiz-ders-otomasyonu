@@ -278,7 +278,7 @@ class TestManager(unittest.TestCase):
         cards = [{"name": "İŞ I", "no": "1"}]
         self.client._parse_course_cards = MagicMock(return_value=cards)
         self.client._get_active_attendance = MagicMock(return_value=None)
-        for name, no in [("İŞ I", "2"), ("iş", None)]:
+        for name, no in [("Kimya", "2"), ("Kimya", None), ("", None)]:
             self.assertIsNone(self.manager.get_zoom_link_safe(name, no))
             self.client._get_active_attendance.assert_not_called()
             self.assertEqual(self.manager.last_error, "COURSE_NOT_FOUND")
@@ -287,10 +287,11 @@ class TestManager(unittest.TestCase):
         self.assertEqual(self.manager.last_error, "")
         cards.append({"name": "İŞ I", "no": "2"})
         self.assertIsNone(self.manager.get_zoom_link_safe("iş ı"))
-        self.client._get_active_attendance.assert_called_once()
-        self.assertEqual(self.manager.last_error, "AMBIGUOUS")
+        self.assertEqual([call.args[0] for call in self.client._get_active_attendance.call_args_list],
+                         ["1", "1", "2"])
+        self.assertEqual(self.manager.last_error, "")
 
-    def test_active_nearest_unique_button_only(self):
+    def test_active_nearest_button_only(self):
         def button(detail, start, end="14:00"):
             return f"""<a onclick="attendLessonProgram({detail}, 1, '23.03.2026 {start}', '23.03.2026 {end}')"></a>"""
         target = datetime.datetime(2026, 3, 23, 13)
@@ -300,8 +301,7 @@ class TestManager(unittest.TestCase):
             for html in (button(1, "12:00", "13:00"), button(1, "bad"), button(1, "13:00", "bad")):
                 self.assertIsNone(find(html, target))
             self.assertEqual(find(button(1, "13:15") + button(2, "13:00"), target)["LessonProgramDetailNo"], "2")
-            self.assertIsNone(find(button(1, "13:00") + button(2, "13:00"), target))
-            self.assertEqual(self.client.last_error, "AMBIGUOUS")
+            self.assertEqual(find(button(1, "13:00") + button(2, "13:00"), target)["LessonProgramDetailNo"], "1")
 
     def test_refresh_explicit_rejection_stops_all_wrappers(self):
         self.client.logged_in = True
